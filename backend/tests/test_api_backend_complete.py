@@ -1,7 +1,7 @@
 """Comprehensive backend API tests for Sprint completion (disposable SQLite only)."""
 
 from collections.abc import Generator
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -342,7 +342,7 @@ def test_procurement_drafts_explicit_submit_and_purchase_orders(
     seeded_api_env: tuple[FastAPI, str, Path, sessionmaker[Session]],
 ) -> None:
     """Verify recommendations, draft CRUD, explicit confirm_submit=True gate, and POs exclude scheduled_delivery_date."""
-    app, _db_url, _db_path, _factory = seeded_api_env
+    app, _db_url, _db_path, factory = seeded_api_env
 
     st_rec, _, body_rec = asgi_get(app, "/api/procurement/recommendations")
     assert st_rec == 200
@@ -633,3 +633,182 @@ def test_reports_csv_formula_protection_activity_and_settings_info(
     dumped = body_set if isinstance(body_set, dict) else {}
     assert "database_url" not in dumped
     assert "ground_truth" not in str(dumped).lower()
+
+
+def test_improved_intelligence_horizon_fefo_shortage_procurement_and_redistribution(
+    seeded_api_env: tuple[FastAPI, str, Path, sessionmaker[Session]],
+) -> None:
+    """Verify 90d forecast support, usable-first FEFO, supply-aware shortage risk, and non-double-counted depot/donor allocation."""
+    app, _db_url, _db_path, factory = seeded_api_env
+
+    # 1. Demand forecast supports 90-day history & 90-day horizon with historical comparison & baseline label
+    st_90, _, body_90 = asgi_get(
+        app,
+        "/api/forecast",
+        {"facility_id": "phc-01", "medicine_id": "amx", "history_days": 90, "horizon_days": 90},
+    )
+    assert st_90 == 200
+    fc_90 = ForecastResponse.model_validate(body_90)
+    assert fc_90.methodology == "operational_baseline_estimate"
+    assert fc_90.accuracy_evaluated is False
+    if fc_90.status == "baseline_ready":
+        assert len(fc_90.forecast_series) == 90
+        assert any("Historical comparison (90d window):" in item for item in fc_90.limitations)
+
+    # 2. FEFO ranks usable active batches ahead of zero-usable expired/quarantined lots
+    with factory() as sess:
+        sess.add_all(
+            [
+                InventoryBatch(
+                    facility_id="phc-01",
+                    medicine_id="ins",
+                    batch_number="EXP-001",
+                    quantity_on_hand=90,
+                    quantity_reserved=0,
+                    expiry_date=settings.snapshot_date - timedelta(days=5),
+                    received_date=settings.snapshot_date - timedelta(days=60),
+                    status="expired",
+                ),
+                InventoryBatch(
+                    facility_id="phc-01",
+                    medicine_id="ins",
+                    batch_number="QUAR-001",
+                    quantity_on_hand=70,
+                    quantity_reserved=0,
+                    expiry_date=settings.snapshot_date + timedelta(days=20),
+                    received_date=settings.snapshot_date - timedelta(days=30),
+                    quarantined_at=settings.snapshot_date,
+                    status="quarantined",
+                ),
+                InventoryBatch(
+                    facility_id="phc-01",
+                    medicine_id="ins",
+                    batch_number="FEFO-USABLE-01",
+                    quantity_on_hand=60,
+                    quantity_reserved=0,
+                    expiry_date=settings.snapshot_date + timedelta(days=25),
+                    received_date=settings.snapshot_date - timedelta(days=20),
+                    status="active",
+                ),
+            ]
+        )
+        sess.commit()
+
+    st_exp, _, body_exp = asgi_get(app, "/api/expiry", {"medicine_id": "ins", "window_days": 90})
+    assert st_exp == 200
+    ex = ExpiryIntelligenceResponse.model_validate(body_exp)
+    assert ex.items[0].usable_quantity > 0
+    for row in ex.items:
+        if row.cohort in ("expired", "quarantined"):
+            assert row.usable_quantity == 0
+            assert row.fefo_priority_rank > ex.items[0].fefo_priority_rank
+
+    # 3. Stockout intelligence classifies open stockouts Critical even with <3 eligible obs days,
+    #    and elevates/mitigates low on-hand stock with confirmed incoming transfers + explains lead time.
+    with factory() as sess:
+        sess.add(
+            StockoutEvent(
+                facility_id="phc-04",
+                medicine_id="met",
+                start_date=settings.snapshot_date - timedelta(days=27),
+                end_date=None,
+                stockout_days=28,
+                cause="under_order",
+                notes="Ongoing outage with <3 clean obs days",
+            )
+        )
+        # Put phc-02 ato on low usable stock mitigated by large authorised incoming transfer
+        for b in sess.scalars(
+            select(InventoryBatch).where(
+                InventoryBatch.facility_id == "phc-02",
+                InventoryBatch.medicine_id == "ato",
+            )
+        ).all():
+            b.quantity_on_hand = 0
+            b.status = "depleted"
+        sess.add(
+            InventoryBatch(
+                facility_id="phc-02",
+                medicine_id="ato",
+                batch_number="LOW-MITIGATED",
+                quantity_on_hand=40,
+                quantity_reserved=0,
+                expiry_date=settings.snapshot_date + timedelta(days=150),
+                received_date=settings.snapshot_date,
+                status="active",
+            )
+        )
+        sess.add(
+            StockTransfer(
+                source_facility_id="depot-01",
+                target_facility_id="phc-02",
+                medicine_id="ato",
+                quantity=500,
+                status="authorised",
+                request_group_id="REQ-MIT-01",
+                requested_at=datetime.combine(
+                    settings.snapshot_date - timedelta(days=1), datetime.min.time()
+                ),
+                authorised_at=datetime.combine(
+                    settings.snapshot_date - timedelta(days=1), datetime.min.time()
+                ),
+                dispatched_at=datetime.combine(
+                    settings.snapshot_date, datetime.min.time()
+                ),
+            )
+        )
+        sess.commit()
+
+    st_so, _, body_so = asgi_get(app, "/api/stockouts")
+    assert st_so == 200
+    so = StockoutIntelligenceResponse.model_validate(body_so)
+    phc4_met = next(w for w in so.watchlist if w.facility_id == "phc-04" and w.medicine_id == "met")
+    assert phc4_met.risk_tier == "Critical"
+    assert "supplier lead time" in phc4_met.explanation
+    phc2_ato = next(w for w in so.watchlist if w.facility_id == "phc-02" and w.medicine_id == "ato")
+    assert phc2_ato.risk_tier == "High"
+    assert "partially mitigated" in phc2_ato.explanation
+
+    # 4 & 5. Depot finite surplus must not be double-allocated across two needy PHCs (both procurement & redistribution)
+    with factory() as sess:
+        for fac_id in ("depot-01", "phc-01", "phc-02", "phc-03", "phc-04"):
+            for b in sess.scalars(
+                select(InventoryBatch).where(
+                    InventoryBatch.facility_id == fac_id,
+                    InventoryBatch.medicine_id == "sal",
+                )
+            ).all():
+                b.quantity_on_hand = 0
+                b.quantity_reserved = 0
+                b.status = "depleted"
+        # Small depot pool of 350 units while phc-01 and phc-02 both hold 0 usable stock
+        sess.add(
+            InventoryBatch(
+                facility_id="depot-01",
+                medicine_id="sal",
+                batch_number="DEPOT-FINITE-SAL",
+                quantity_on_hand=350,
+                quantity_reserved=0,
+                expiry_date=settings.snapshot_date + timedelta(days=120),
+                received_date=settings.snapshot_date,
+                status="active",
+            )
+        )
+        sess.commit()
+
+    st_proc, _, body_proc = asgi_get(app, "/api/procurement/recommendations")
+    assert st_proc == 200
+    proc = ProcurementRecommendationsResponse.model_validate(body_proc)
+    sal_proc = [r for r in proc.items if r.medicine_id == "sal"]
+    sal_depot_allocated = sum(
+        r.recommended_units for r in sal_proc if r.action_type == "redistribution"
+    )
+    assert sal_depot_allocated <= 350
+
+    st_red, _, body_red = asgi_get(app, "/api/redistribution/recommendations")
+    assert st_red == 200
+    red = RedistributionRecommendationsResponse.model_validate(body_red)
+    sal_red_total = sum(
+        r.recommended_units for r in red.items if r.medicine_id == "sal" and r.source_facility_id == "depot-01"
+    )
+    assert sal_red_total <= 350

@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from sqlalchemy.orm import sessionmaker
 
 from app.schemas.forecast import ForecastBacktestResponse
-from app.services.backtest_service import _chronological_split, _metrics
+from app.services.backtest_service import _chronological_split, _metrics, _paired_metrics
 from tests.conftest import asgi_get
 
 
@@ -38,6 +38,21 @@ def test_metrics_include_zero_targets_except_for_mape() -> None:
     assert zero_only.excluded_zero_demand_cases == 2
 
 
+def test_model_metrics_use_only_identical_dates_with_baseline_predictions() -> None:
+    ml_metrics, baseline_metrics, paired_count = _paired_metrics(
+        [0, 2, 4],
+        [10.0, 1.0, 6.0],
+        [None, 1.0, 3.0],
+    )
+
+    assert paired_count == 2
+    assert ml_metrics.evaluated_observation_count == 2
+    assert baseline_metrics.evaluated_observation_count == 2
+    assert ml_metrics.mae == 1.5
+    assert baseline_metrics.mae == 1.0
+    assert ml_metrics.excluded_zero_demand_cases == 0
+
+
 def test_backtest_api_is_labeled_chronological_and_reproducible(
     seeded_api_env: tuple[FastAPI, str, Path, sessionmaker[Any]],
 ) -> None:
@@ -58,7 +73,9 @@ def test_backtest_api_is_labeled_chronological_and_reproducible(
         assert series.model_name.startswith("NumPy Ridge Regression")
         assert series.training_period_end < series.test_period_start
         assert series.test_observation_count == len(series.predictions)
-        assert series.ml_metrics.mae >= 0
+        assert series.paired_observation_count == series.ml_metrics.evaluated_observation_count
+        assert series.paired_observation_count == series.baseline_metrics.evaluated_observation_count
+        assert series.ml_metrics.mae is None or series.ml_metrics.mae >= 0
         assert series.baseline_metrics.rmse is None or series.baseline_metrics.rmse >= 0
         assert series.baseline_metrics.evaluated_observation_count == sum(
             prediction.baseline_predicted_units is not None

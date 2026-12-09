@@ -84,20 +84,24 @@ export function getTimeGreeting(now: Date = new Date()): string {
   return "Good evening";
 }
 
-export const formatNumber = (value: number) => value.toLocaleString("en-US");
+const numberFormatter = new Intl.NumberFormat("en-US");
+const dateFormatter = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+const dateTimeFormatter = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
 
-export const formatDate = (date: string | Date) =>
-  new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" }).format(
-    new Date(date),
-  );
+export const formatNumber = (value: number) => numberFormatter.format(value);
 
-export const formatDateTime = (iso: string) =>
-  new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(new Date(iso));
+export const formatDate = (date: string | Date) => dateFormatter.format(new Date(date));
+
+export const formatDateTime = (iso: string) => dateTimeFormatter.format(new Date(iso));
 
 export const daysFromSnapshot = (date: string, refDate?: string) => {
   const base = new Date(`${refDate ?? todayIsoDate()}T12:00:00Z`).getTime();

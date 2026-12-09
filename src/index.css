@@ -8,7 +8,7 @@
   body {
     font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   }
-  :is(button, a, input, select):focus-visible,
+  :is(button, a, input, select, summary):focus-visible,
   [tabindex]:focus-visible {
     outline: 2px solid var(--accent, #20cf9a);
     outline-offset: 4px;
@@ -1235,6 +1235,27 @@ select.control {
 .chart-legend button:nth-child(2) i {
   border-top-style: dashed;
 }
+.chart-data-alternative {
+  margin-top: 10px;
+}
+.chart-data-alternative summary {
+  width: fit-content;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.chart-data-scroll {
+  margin-top: 8px;
+}
+.chart-data-scroll table {
+  min-width: 570px;
+}
+.chart-data-scroll td {
+  white-space: normal;
+}
 .risk-panel {
   display: flex;
   flex-direction: column;
@@ -2354,9 +2375,22 @@ tr.highlight-row {
   z-index: 75;
   display: grid;
   place-items: center;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
   padding: 20px;
   background: var(--bg);
+  color: var(--text);
+  border: 0;
   overflow-y: auto;
+}
+.welcome-screen:not([open]) {
+  display: none;
+}
+.welcome-screen::backdrop {
+  background: var(--bg);
 }
 .welcome-screen::before {
   content: "";

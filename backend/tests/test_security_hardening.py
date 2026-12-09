@@ -112,6 +112,32 @@ def test_payload_limit_rate_limit_validation_sqli_and_csv_tab_injection(
     assert st_big == 413
     assert body_big["code"] == "payload_too_large"
 
+    # Chunked bodies without Content-Length are bounded while being read and rejected.
+    st_streamed, _, body_streamed = asgi_request(
+        app,
+        "POST",
+        "/api/inventory/receive",
+        request_chunks=[b'{"batch_number":"', b"A" * 200_000, b"A" * 70_000, b'"}'],
+        include_content_length=False,
+        headers={"Transfer-Encoding": "chunked"},
+    )
+    assert st_streamed == 413
+    assert body_streamed["code"] == "payload_too_large"
+
+    # A small chunked body is replayed intact to the route handler.
+    st_chunked, _, _ = asgi_request(
+        app,
+        "POST",
+        "/api/procurement/drafts",
+        request_chunks=[
+            b'{"facility_id":"phc-04",',
+            b'"medicine_id":"ins","draft_units":50}',
+        ],
+        include_content_length=False,
+        headers={"Transfer-Encoding": "chunked"},
+    )
+    assert st_chunked == 201
+
     # 2. Extra unexpected keys rejected without traceback -> 422
     st_extra, _, body_extra = asgi_request(
         app,

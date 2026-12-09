@@ -5,12 +5,85 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.router import api_router
 from app.core.config import Settings, settings
 from app.core.security import InMemoryRateLimiter, classify_rate_bucket, verify_operator_token
 from app.schemas.common import ErrorResponse
 from app.services.stock_metrics import ApiDomainError
+
+
+class RequestBodyLimitMiddleware:
+    """Reject oversized mutation bodies before buffering them for route handlers."""
+
+    def __init__(self, app: ASGIApp, max_body_bytes: int) -> None:
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"].upper() not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+
+        async def reject(status_code: int, code: str, message: str) -> None:
+            response = JSONResponse(
+                status_code=status_code,
+                content=ErrorResponse(code=code, message=message, detail=None).model_dump(),
+            )
+            await response(scope, receive, send)
+
+        raw_length = Headers(scope=scope).get("content-length")
+        if raw_length is not None:
+            try:
+                declared_length = int(raw_length)
+            except ValueError:
+                await reject(400, "invalid_content_length", "Invalid Content-Length header.")
+                return
+            if declared_length < 0:
+                await reject(400, "invalid_content_length", "Invalid Content-Length header.")
+                return
+            if declared_length > self.max_body_bytes:
+                await reject(
+                    413,
+                    "payload_too_large",
+                    f"Request body exceeds {self.max_body_bytes} byte limit.",
+                )
+                return
+
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > self.max_body_bytes:
+                await reject(
+                    413,
+                    "payload_too_large",
+                    f"Request body exceeds {self.max_body_bytes} byte limit.",
+                )
+                return
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+
+        body = b"".join(chunks)
+        body_sent = False
+
+        async def replay_body() -> dict[str, object]:
+            nonlocal body_sent
+            if body_sent:
+                return {"type": "http.disconnect"}
+            body_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, replay_body, send)
 
 
 def create_app(app_settings: Settings | None = None) -> FastAPI:
@@ -34,41 +107,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
 
     @application.middleware("http")
     async def security_and_abuse_middleware(request: Request, call_next):
-        # 1. Request payload size limit
-        if request.method.upper() in ("POST", "PUT", "PATCH"):
-            raw_len = request.headers.get("content-length")
-            if raw_len is not None:
-                try:
-                    if int(raw_len) > cfg.max_request_body_bytes:
-                        return JSONResponse(
-                            status_code=413,
-                            content=ErrorResponse(
-                                code="payload_too_large",
-                                message=f"Request body exceeds {cfg.max_request_body_bytes} byte limit.",
-                                detail=None,
-                            ).model_dump(),
-                        )
-                except ValueError:
-                    return JSONResponse(
-                        status_code=400,
-                        content=ErrorResponse(
-                            code="invalid_content_length",
-                            message="Invalid Content-Length header.",
-                            detail=None,
-                        ).model_dump(),
-                    )
-            body = await request.body()
-            if len(body) > cfg.max_request_body_bytes:
-                return JSONResponse(
-                    status_code=413,
-                    content=ErrorResponse(
-                        code="payload_too_large",
-                        message=f"Request body exceeds {cfg.max_request_body_bytes} byte limit.",
-                        detail=None,
-                    ).model_dump(),
-                )
-
-        # 2. Server-side operator key enforcement on mutations when configured or in production
+        # 1. Server-side operator key enforcement on mutations when configured or in production
         if request.method.upper() in ("POST", "PUT", "PATCH", "DELETE") and cfg.operator_api_key:
             ok_auth = verify_operator_token(
                 expected_key=cfg.operator_api_key,
@@ -86,7 +125,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
                     headers={"WWW-Authenticate": "Bearer"},
                 )
 
-        # 3. Process-local in-memory rate limiting calibrated per endpoint sensitivity
+        # 2. Process-local in-memory rate limiting calibrated per endpoint sensitivity
         if cfg.rate_limit_enabled and request.method.upper() != "OPTIONS":
             client_ip = request.client.host if request.client else "unknown"
             bucket, limit = classify_rate_bucket(request.method, request.url.path)
@@ -109,7 +148,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
 
         response = await call_next(request)
 
-        # 4. Security headers (CSP tailored to avoid breaking local Swagger docs if enabled in dev)
+        # 3. Security headers (CSP tailored to avoid breaking local Swagger docs if enabled in dev)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -125,6 +164,11 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
                 "max-age=31536000; includeSubDomains",
             )
         return response
+
+    application.add_middleware(
+        RequestBodyLimitMiddleware,
+        max_body_bytes=cfg.max_request_body_bytes,
+    )
 
     # Outer CORSMiddleware ensures CORS headers appear even on 401/413/429 responses
     application.add_middleware(

@@ -122,6 +122,10 @@ def get_dashboard_overview(
             InventoryBatch.status == "quarantined",
             InventoryBatch.quantity_on_hand > 0,
             InventoryBatch.received_date <= reference_date,
+            (
+                InventoryBatch.quarantined_at.is_(None)
+                | (InventoryBatch.quarantined_at <= reference_date)
+            ),
         )
         .order_by(InventoryBatch.id)
     ).all()

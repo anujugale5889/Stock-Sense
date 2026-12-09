@@ -108,6 +108,28 @@ def _metrics(actual: list[int], predicted: list[float]) -> BacktestMetrics:
     )
 
 
+def _paired_metrics(
+    actual: list[int],
+    ml_predicted: list[float],
+    baseline_predicted: list[float | None],
+) -> tuple[BacktestMetrics, BacktestMetrics, int]:
+    """Compare both models only on dates with an actual and baseline forecast."""
+    if len(actual) != len(ml_predicted) or len(actual) != len(baseline_predicted):
+        raise ValueError("Backtest prediction arrays must have matching lengths.")
+    paired = [
+        index for index, prediction in enumerate(baseline_predicted)
+        if prediction is not None
+    ]
+    paired_actual = [actual[index] for index in paired]
+    paired_ml = [ml_predicted[index] for index in paired]
+    paired_baseline = [baseline_predicted[index] for index in paired]
+    return (
+        _metrics(paired_actual, paired_ml),
+        _metrics(paired_actual, [value for value in paired_baseline if value is not None]),
+        len(paired),
+    )
+
+
 def run_historical_backtest(
     db: Session,
     *,
@@ -184,10 +206,9 @@ def run_historical_backtest(
             continue
 
         intercept, coefficients = _fit_ridge(training)
-        actuals: list[int] = []
+        test_actuals: list[int] = []
         ml_predictions: list[float] = []
-        baseline_actuals: list[int] = []
-        baseline_predictions: list[float] = []
+        baseline_predictions: list[float | None] = []
         prediction_rows: list[BacktestPrediction] = []
         for test_offset, (target_date, actual) in enumerate(test):
             prior_observations = points[: len(training) + test_offset]
@@ -205,11 +226,9 @@ def run_historical_backtest(
                 if baseline_window
                 else None
             )
-            actuals.append(actual)
+            test_actuals.append(actual)
             ml_predictions.append(ml_prediction)
-            if baseline_prediction is not None:
-                baseline_actuals.append(actual)
-                baseline_predictions.append(baseline_prediction)
+            baseline_predictions.append(baseline_prediction)
             prediction_rows.append(
                 BacktestPrediction(
                     date=target_date,
@@ -225,6 +244,9 @@ def run_historical_backtest(
 
         facility = facilities[series_facility_id]
         medicine = medicines[series_medicine_id]
+        ml_metrics, baseline_metrics, paired_count = _paired_metrics(
+            test_actuals, ml_predictions, baseline_predictions
+        )
         results.append(
             ForecastBacktestSeries(
                 facility_id=series_facility_id,
@@ -238,8 +260,9 @@ def run_historical_backtest(
                 test_period_end=test[-1][0],
                 training_observation_count=len(training),
                 test_observation_count=len(test),
-                ml_metrics=_metrics(actuals, ml_predictions),
-                baseline_metrics=_metrics(baseline_actuals, baseline_predictions),
+                paired_observation_count=paired_count,
+                ml_metrics=ml_metrics,
+                baseline_metrics=baseline_metrics,
                 predictions=prediction_rows,
             )
         )

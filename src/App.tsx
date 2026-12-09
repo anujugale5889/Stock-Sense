@@ -79,6 +79,20 @@ function WelcomePrompt({
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const inputId = "welcome-display-name";
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
+    return () => {
+      if (dialog.open) dialog.close();
+      window.requestAnimationFrame(() => {
+        document.getElementById("main-content")?.focus({ preventScroll: true });
+      });
+    };
+  }, []);
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -91,7 +105,21 @@ function WelcomePrompt({
   }
 
   return (
-    <div className="welcome-screen" role="dialog" aria-modal="true" aria-labelledby="welcome-heading">
+    <dialog
+      ref={dialogRef}
+      className="welcome-screen"
+      aria-labelledby="welcome-heading"
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          setError("Enter your display name to continue.");
+          inputRef.current?.focus();
+        }
+      }}
+      onCancel={(event) => {
+        event.preventDefault();
+      }}
+    >
       <div className="intro-orbit" aria-hidden="true" />
       <div className="welcome-card">
         <div className="welcome-head">
@@ -107,10 +135,13 @@ function WelcomePrompt({
             Display name
             <input
               id={inputId}
+              ref={inputRef}
               type="text"
               autoFocus
               maxLength={50}
               autoComplete="name"
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? "welcome-error" : undefined}
               placeholder="Enter your name"
               value={name}
               onChange={(e) => {
@@ -120,7 +151,7 @@ function WelcomePrompt({
             />
           </label>
           {error && (
-            <p className="error-inline" role="alert">
+            <p id="welcome-error" className="error-inline" role="alert">
               {error}
             </p>
           )}
@@ -132,7 +163,7 @@ function WelcomePrompt({
           Saved locally in this browser for personalized greetings only.
         </p>
       </div>
-    </div>
+    </dialog>
   );
 }
 
@@ -1586,6 +1617,7 @@ export default function App() {
         <main
           id="main-content"
           className="workspace"
+          tabIndex={-1}
           ref={contentRef}
           key={`${page}-${intro ? "preload" : "active"}`}
           onPointerOver={setTiltTarget}

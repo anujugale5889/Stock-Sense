@@ -828,9 +828,16 @@ function Inventory(p: PageProps) {
               <button
                 type="button"
                 className="button secondary"
-                onClick={() => {
-                  api.downloadReportCsv("inventory_snapshot", "stock-sense-inventory-snapshot.csv");
-                  p.toast("Downloading inventory snapshot CSV");
+                onClick={async () => {
+                  try {
+                    await api.downloadReportCsv(
+                      "inventory_snapshot",
+                      "stock-sense-inventory-snapshot.csv",
+                    );
+                    p.toast("Downloading inventory snapshot CSV");
+                  } catch (error) {
+                    p.toast(error instanceof Error ? error.message : "CSV export failed.");
+                  }
                 }}
               >
                 Export CSV <Icon name="download" size={16} />
@@ -1844,9 +1851,16 @@ function Procurement(p: PageProps) {
             <button
               type="button"
               className="button secondary"
-              onClick={() => {
-                api.downloadReportCsv("procurement_draft", "stock-sense-procurement-draft.csv");
-                p.toast("Exporting procurement drafts CSV");
+              onClick={async () => {
+                try {
+                  await api.downloadReportCsv(
+                    "procurement_draft",
+                    "stock-sense-procurement-draft.csv",
+                  );
+                  p.toast("Exporting procurement drafts CSV");
+                } catch (error) {
+                  p.toast(error instanceof Error ? error.message : "CSV export failed.");
+                }
               }}
             >
               Export CSV <Icon name="download" size={16} />
@@ -2180,9 +2194,13 @@ function Reports(p: PageProps) {
               <button
                 type="button"
                 className="button primary"
-                onClick={() => {
-                  api.downloadReportCsv(kind, `stock-sense-${kind}.csv`);
-                  p.toast(`Downloading ${kind} CSV`);
+                onClick={async () => {
+                  try {
+                    await api.downloadReportCsv(kind, `stock-sense-${kind}.csv`);
+                    p.toast(`Downloading ${kind} CSV`);
+                  } catch (error) {
+                    p.toast(error instanceof Error ? error.message : "CSV export failed.");
+                  }
                 }}
               >
                 Download CSV <Icon name="download" size={16} />

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -72,11 +72,7 @@ def list_batches(
     fac_map = {f.id: f for f in db.scalars(select(Facility)).all()}
     med_map = {m.id: m for m in db.scalars(select(Medicine)).all()}
 
-    stmt = select(InventoryBatch).order_by(
-        InventoryBatch.expiry_date.asc(),
-        InventoryBatch.received_date.asc(),
-        InventoryBatch.id.asc(),
-    )
+    conditions = []
     if facility_id is not None:
         if facility_id not in fac_map:
             raise ApiDomainError(
@@ -84,7 +80,7 @@ def list_batches(
                 code="facility_not_found",
                 message=f"Unknown facility_id: {facility_id}",
             )
-        stmt = stmt.where(InventoryBatch.facility_id == facility_id)
+        conditions.append(InventoryBatch.facility_id == facility_id)
     if medicine_id is not None:
         if medicine_id not in med_map:
             raise ApiDomainError(
@@ -92,25 +88,42 @@ def list_batches(
                 code="medicine_not_found",
                 message=f"Unknown medicine_id: {medicine_id}",
             )
-        stmt = stmt.where(InventoryBatch.medicine_id == medicine_id)
+        conditions.append(InventoryBatch.medicine_id == medicine_id)
     if status is not None:
-        stmt = stmt.where(InventoryBatch.status == status)
+        conditions.append(InventoryBatch.status == status)
     elif not include_depleted:
-        stmt = stmt.where(InventoryBatch.status != "depleted")
+        conditions.append(InventoryBatch.status != "depleted")
 
-    all_rows = db.scalars(stmt).all()
     if search:
-        needle = search.strip().lower()
-        all_rows = [
-            b
-            for b in all_rows
-            if needle in b.batch_number.lower()
-            or needle in med_map[b.medicine_id].name.lower()
-            or needle in fac_map[b.facility_id].name.lower()
-        ]
+        needle = search.strip()
+        if needle:
+            conditions.append(
+                or_(
+                    InventoryBatch.batch_number.contains(needle, autoescape=True),
+                    Medicine.name.contains(needle, autoescape=True),
+                    Facility.name.contains(needle, autoescape=True),
+                )
+            )
 
-    total = len(all_rows)
-    sliced = all_rows[offset : offset + limit]
+    stmt = (
+        select(InventoryBatch)
+        .join(Medicine, Medicine.id == InventoryBatch.medicine_id)
+        .join(Facility, Facility.id == InventoryBatch.facility_id)
+        .where(*conditions)
+        .order_by(
+            InventoryBatch.expiry_date.asc(),
+            InventoryBatch.received_date.asc(),
+            InventoryBatch.id.asc(),
+        )
+    )
+    total = db.scalar(
+        select(func.count(InventoryBatch.id))
+        .select_from(InventoryBatch)
+        .join(Medicine, Medicine.id == InventoryBatch.medicine_id)
+        .join(Facility, Facility.id == InventoryBatch.facility_id)
+        .where(*conditions)
+    ) or 0
+    sliced = db.scalars(stmt.limit(limit).offset(offset)).all()
     return BatchListResponse(
         reference_date=reference_date,
         total=total,
@@ -168,13 +181,23 @@ def list_inventory_transactions(
     if medicine_id is not None:
         stmt = stmt.where(InventoryTransaction.medicine_id == medicine_id)
 
-    rows = db.scalars(stmt).all()
-    batches = {
-        b.id: b.batch_number
-        for b in db.scalars(select(InventoryBatch)).all()
-    }
-    total = len(rows)
-    sliced = rows[offset : offset + limit]
+    total = db.scalar(
+        select(func.count()).select_from(stmt.order_by(None).subquery())
+    ) or 0
+    sliced = db.scalars(stmt.limit(limit).offset(offset)).all()
+    batch_ids = {tx.batch_id for tx in sliced}
+    batches = (
+        {
+            batch_id: batch_number
+            for batch_id, batch_number in db.execute(
+                select(InventoryBatch.id, InventoryBatch.batch_number).where(
+                    InventoryBatch.id.in_(batch_ids)
+                )
+            ).all()
+        }
+        if batch_ids
+        else {}
+    )
     return InventoryTransactionListResponse(
         total=total,
         limit=limit,

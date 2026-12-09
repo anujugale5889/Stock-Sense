@@ -1,7 +1,7 @@
 """Shared pytest fixtures using isolated temporary file-based SQLite databases."""
 
 import asyncio
-from collections.abc import Callable, Generator
+from collections.abc import Generator, Sequence
 import json
 from pathlib import Path
 from typing import Any
@@ -38,22 +38,27 @@ def asgi_request(
     *,
     headers: dict[str, str] | None = None,
     raw_body: bytes | None = None,
+    request_chunks: Sequence[bytes] | None = None,
+    include_content_length: bool = True,
     parse_json: bool = True,
 ) -> tuple[int, dict[str, str], Any]:
     """Execute an in-process ASGI HTTP request against a FastAPI app without external HTTP clients."""
     encoded_qs = urlencode(
         [(k, str(v)) for k, v in (query_params or {}).items() if v is not None]
     ).encode("ascii")
-    if raw_body is not None:
+    if request_chunks is not None:
+        body_bytes = b"".join(request_chunks)
+    elif raw_body is not None:
         body_bytes = raw_body
     elif json_body is not None:
         body_bytes = json.dumps(json_body).encode("utf-8")
     else:
         body_bytes = b""
     req_headers: list[tuple[bytes, bytes]] = [(b"host", b"testserver")]
-    if json_body is not None or raw_body is not None:
+    if json_body is not None or raw_body is not None or request_chunks is not None:
         req_headers.append((b"content-type", b"application/json"))
-        req_headers.append((b"content-length", str(len(body_bytes)).encode("ascii")))
+        if include_content_length:
+            req_headers.append((b"content-length", str(len(body_bytes)).encode("ascii")))
     for k, v in (headers or {}).items():
         req_headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
 
@@ -75,14 +80,20 @@ def asgi_request(
     async def _run() -> tuple[int, dict[str, str], bytes]:
         status_code = 500
         headers: dict[str, str] = {}
-        chunks: list[bytes] = []
-        sent_request = False
+        response_chunks: list[bytes] = []
+        request_parts = list(request_chunks) if request_chunks is not None else [body_bytes]
+        next_chunk = 0
 
         async def receive() -> dict[str, Any]:
-            nonlocal sent_request
-            if not sent_request:
-                sent_request = True
-                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            nonlocal next_chunk
+            if next_chunk < len(request_parts):
+                body = request_parts[next_chunk]
+                next_chunk += 1
+                return {
+                    "type": "http.request",
+                    "body": body,
+                    "more_body": next_chunk < len(request_parts),
+                }
             return {"type": "http.disconnect"}
 
         async def send(message: dict[str, Any]) -> None:
@@ -94,10 +105,10 @@ def asgi_request(
                     for k, v in message.get("headers", [])
                 }
             elif message["type"] == "http.response.body":
-                chunks.append(message.get("body", b""))
+                response_chunks.append(message.get("body", b""))
 
         await application(scope, receive, send)
-        return status_code, headers, b"".join(chunks)
+        return status_code, headers, b"".join(response_chunks)
 
     status, resp_headers, raw_body = asyncio.run(_run())
     if not raw_body:

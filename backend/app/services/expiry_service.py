@@ -23,7 +23,7 @@ def _classify_batch(b: InventoryBatch, reference_date: date) -> tuple[ExpiryCoho
     if b.expiry_date is None:
         return "missing_expiry", None
     days_left = (b.expiry_date - reference_date).days
-    if b.status == "quarantined":
+    if b.status == "quarantined" and (b.quarantined_at is None or b.quarantined_at <= reference_date):
         return "quarantined", days_left
     if b.status == "expired" or days_left <= 0:
         return "expired", days_left
@@ -79,8 +79,18 @@ def get_expiry_intelligence(
         )
     ).all()
 
-    # Keep physical/relevant batches (quantity_on_hand > 0 or explicitly expired)
-    relevant = [b for b in all_batches if b.quantity_on_hand > 0 or b.status == "expired"]
+    # Prioritise dispensable FEFO batches first (usable > 0 sorted earliest expiry first),
+    # followed by expired/quarantined/zero-usable lots requiring containment review.
+    relevant = sorted(
+        [b for b in all_batches if b.quantity_on_hand > 0 or b.status == "expired"],
+        key=lambda b: (
+            0 if b.usable_quantity(reference_date) > 0 else 1,
+            b.expiry_date if b.expiry_date is not None else date.max,
+            -b.usable_quantity(reference_date),
+            b.received_date,
+            b.id,
+        ),
+    )
 
     expired_count = 0
     exp30_count = 0

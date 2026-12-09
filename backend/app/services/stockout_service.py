@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 import math
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -15,6 +15,7 @@ from app.db.models import (
     PurchaseOrder,
     StockoutEvent,
     StockTransfer,
+    Supplier,
     calculate_usable_stock,
 )
 from app.schemas.common import RiskTier
@@ -25,7 +26,9 @@ from app.schemas.stockouts import (
 )
 from app.services.stock_metrics import (
     ApiDomainError,
+    assess_incoming_supply,
     compute_trailing_uncensored_rates,
+    describe_incoming_supply,
     derive_risk_tier,
 )
 
@@ -47,6 +50,7 @@ def get_stockout_intelligence(
     """Return facility x medicine stockout watchlist and operational stockout episodes."""
     fac_map = {f.id: f for f in db.scalars(select(Facility).order_by(Facility.id)).all()}
     med_map = {m.id: m for m in db.scalars(select(Medicine).order_by(Medicine.id)).all()}
+    sup_map = {s.id: s for s in db.scalars(select(Supplier).order_by(Supplier.id)).all()}
 
     if facility_id is not None and facility_id not in fac_map:
         raise ApiDomainError(
@@ -66,30 +70,26 @@ def get_stockout_intelligence(
     for b in all_batches:
         batches_by_key.setdefault((b.facility_id, b.medicine_id), []).append(b)
 
-    pending_in_map: dict[tuple[str, str], int] = {}
+    transfers_by_key: dict[tuple[str, str], list[StockTransfer]] = {}
     for tr in db.scalars(
-        select(StockTransfer).where(StockTransfer.status.in_(("authorised", "in_transit")))
+        select(StockTransfer)
     ).all():
-        k = (tr.target_facility_id, tr.medicine_id)
-        pending_in_map[k] = pending_in_map.get(k, 0) + tr.quantity
+        transfers_by_key.setdefault((tr.target_facility_id, tr.medicine_id), []).append(tr)
 
-    delayed_pos_by_med: dict[str, list[str]] = {}
-    for po in db.scalars(
-        select(PurchaseOrder).where(
-            PurchaseOrder.status == "delayed",
-            PurchaseOrder.expected_delivery_date < reference_date,
-        )
-    ).all():
-        delayed_pos_by_med.setdefault(po.medicine_id, []).append(po.order_number)
+    purchase_orders_by_key: dict[tuple[str, str], list[PurchaseOrder]] = {}
+    for po in db.scalars(select(PurchaseOrder)).all():
+        purchase_orders_by_key.setdefault((po.facility_id, po.medicine_id), []).append(po)
 
     open_events_by_key: dict[tuple[str, str], StockoutEvent] = {}
     for ev in db.scalars(
-        select(StockoutEvent).where(
-            StockoutEvent.end_date.is_(None),
+        select(StockoutEvent)
+        .where(
             StockoutEvent.start_date <= reference_date,
+            or_(StockoutEvent.end_date.is_(None), StockoutEvent.end_date >= reference_date),
         )
+        .order_by(StockoutEvent.start_date.desc(), StockoutEvent.id.desc())
     ).all():
-        open_events_by_key[(ev.facility_id, ev.medicine_id)] = ev
+        open_events_by_key.setdefault((ev.facility_id, ev.medicine_id), ev)
 
     rates = compute_trailing_uncensored_rates(db, reference_date=reference_date)
 
@@ -109,11 +109,26 @@ def get_stockout_intelligence(
                 medicine_id=med.id,
                 reference_date=reference_date,
             )
-            pending_in = pending_in_map.get(key, 0)
             rate_raw, obs_days = rates.get(key, (None, 0))
+            supply = assess_incoming_supply(
+                usable_stock=usable,
+                daily_rate=rate_raw,
+                reference_date=reference_date,
+                purchase_orders=purchase_orders_by_key.get(key, ()),
+                transfers=transfers_by_key.get(key, ()),
+            )
+            pending_in = supply.pending_transfer_units
+            net_incoming = supply.available_before_depletion
+            sup = sup_map.get(med.preferred_supplier_id)
+            lead_time_days = sup.expected_lead_time_days if sup is not None else None
             rate = round(rate_raw, 2) if rate_raw is not None else None
             days_left = (
                 round(usable / rate_raw, 1) if (rate_raw is not None and rate_raw > 0) else None
+            )
+            eff_cov = (
+                round((usable + net_incoming) / rate_raw, 1)
+                if (rate_raw is not None and rate_raw > 0)
+                else None
             )
             depletion_dt = (
                 reference_date + timedelta(days=math.floor(days_left))
@@ -127,31 +142,92 @@ def get_stockout_intelligence(
                 safety_buffer_days=med.safety_buffer_days,
                 target_coverage_days=med.target_coverage_days,
                 has_open_stockout=open_ev is not None,
+                effective_coverage_days=eff_cov,
+                confirmed_incoming_units=net_incoming,
+                supplier_lead_time_days=lead_time_days,
+                zero_stock_is_critical=(
+                    rate_raw is not None
+                    or any(
+                        batch.received_date <= reference_date
+                        for batch in batches_by_key.get(key, ())
+                    )
+                ),
             )
             if risk_tier is not None and tier != risk_tier:
                 continue
 
+            lt_note = f"supplier lead time {lead_time_days}d" if lead_time_days is not None else "lead time N/A"
+            supply_context = (
+                f"{usable} usable units; {lt_note}. {describe_incoming_supply(supply)}"
+            )
+
             if open_ev is not None:
-                explanation = f"Open stockout event since {open_ev.start_date.isoformat()} ({open_ev.cause})."
-                rec_action = "Review emergency redistribution or create procurement draft."
+                explanation = (
+                    f"Open stockout event since {open_ev.start_date.isoformat()} ({open_ev.cause}); "
+                    f"{supply_context}"
+                )
+                rec_action = "Expedite emergency depot/peer transfer or follow up open purchase order."
             elif tier is None:
                 explanation = (
-                    f"Insufficient eligible baseline observations ({obs_days} day(s)) to compute coverage."
+                    f"Insufficient eligible baseline observations ({obs_days} day(s)); {supply_context}"
                 )
                 rec_action = "Monitor physical stock until >= 3 eligible observation days exist."
             elif tier == "Critical":
-                delayed_list = delayed_pos_by_med.get(med.id)
-                extra = f" Upstream delayed PO(s): {', '.join(delayed_list)}." if delayed_list else ""
-                explanation = f"Coverage ({days_left}d) is below safety buffer ({med.safety_buffer_days}d).{extra}"
-                rec_action = "Prioritize replenishment draft or depot redistribution."
+                if usable == 0:
+                    demand_note = (
+                        f" Demand estimate unavailable ({obs_days} eligible observation days)."
+                        if rate_raw is None
+                        else f" Estimated use is {rate:.1f} units/day from {obs_days} eligible days."
+                    )
+                    explanation = (
+                        f"Zero usable stock is a physical supply emergency.{demand_note} "
+                        f"{supply_context}"
+                    )
+                    rec_action = (
+                        "Escalate immediate physical replenishment; do not infer a quantity when demand evidence is insufficient."
+                        if rate_raw is None
+                        else "Prioritize immediate depot redistribution or emergency purchase draft."
+                    )
+                else:
+                    explanation = (
+                        f"On-hand coverage ({days_left}d at {rate:.1f}/d) is below "
+                        f"{med.safety_buffer_days}d safety buffer without sufficient arrivals before depletion "
+                        f"({eff_cov}d effective cover); {supply_context}"
+                    )
+                    rec_action = "Prioritize immediate depot redistribution or emergency purchase draft."
             elif tier == "High":
-                explanation = f"Coverage ({days_left}d) sits within high-watch band near {med.safety_buffer_days}d safety buffer."
-                rec_action = "Schedule replenishment draft in next review cycle."
+                if days_left is not None and days_left < med.safety_buffer_days and net_incoming > 0:
+                    explanation = (
+                        f"On-hand coverage ({days_left}d) is below {med.safety_buffer_days}d safety buffer, "
+                        f"partially mitigated by incoming supply ({eff_cov}d effective cover); {supply_context}"
+                    )
+                    rec_action = "Track estimated transfer/PO arrival closely and hold a contingency buffer."
+                elif (
+                    net_incoming == 0
+                    and lead_time_days is not None
+                    and days_left is not None
+                    and days_left < lead_time_days
+                ):
+                    explanation = (
+                        f"On-hand coverage ({days_left}d) is shorter than supplier lead time ({lead_time_days}d) "
+                        f"with zero arrivals estimated before depletion; {supply_context}"
+                    )
+                    rec_action = "Create replenishment draft or depot transfer before stock falls below buffer."
+                else:
+                    explanation = (
+                        f"On-hand coverage ({days_left}d at {rate:.1f}/d) sits near {med.safety_buffer_days}d "
+                        f"safety buffer; {supply_context}"
+                    )
+                    rec_action = "Schedule replenishment draft in next review cycle."
             elif tier == "Medium":
-                explanation = f"Coverage ({days_left}d) is below target coverage ({med.target_coverage_days}d)."
-                rec_action = "Monitor consumption and incoming transfers."
+                explanation = (
+                    f"On-hand coverage ({days_left}d) is below {med.target_coverage_days}d target; {supply_context}"
+                )
+                rec_action = "Monitor daily consumption and confirm pipeline arrivals stay on schedule."
             else:
-                explanation = f"Coverage ({days_left}d) meets or exceeds {med.target_coverage_days}d target."
+                explanation = (
+                    f"On-hand coverage ({days_left}d) meets or exceeds {med.target_coverage_days}d target; {supply_context}"
+                )
                 rec_action = "No immediate replenishment required."
 
             watchlist.append(
@@ -199,9 +275,10 @@ def get_stockout_intelligence(
     if open_only:
         ev_stmt = ev_stmt.where(StockoutEvent.end_date.is_(None))
 
-    all_events = db.scalars(ev_stmt).all()
-    events_total = len(all_events)
-    sliced_events = all_events[offset : offset + limit]
+    events_total = db.scalar(
+        select(func.count()).select_from(ev_stmt.order_by(None).subquery())
+    ) or 0
+    sliced_events = db.scalars(ev_stmt.limit(limit).offset(offset)).all()
 
     return StockoutIntelligenceResponse(
         reference_date=reference_date,

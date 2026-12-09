@@ -1,7 +1,7 @@
 """Checkpoint 3A tests for read-only dashboard & reference API endpoints."""
 
 from collections.abc import Generator
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,9 @@ from app.core.config import settings
 from app.data_gen.pipeline import create_readonly_db_engine
 from app.db.models import (
     InventoryBatch,
+    PurchaseOrder,
+    StockTransfer,
+    StockoutEvent,
     calculate_physical_stock,
     calculate_usable_stock,
     query_physical_stock,
@@ -29,7 +32,8 @@ from app.schemas.inventory import (
     MedicineListResponse,
     SupplierListResponse,
 )
-from app.services.stock_metrics import ApiDomainError
+from app.schemas.stockouts import StockoutIntelligenceResponse
+from app.services.stock_metrics import ApiDomainError, assess_incoming_supply
 from tests.conftest import asgi_get
 
 FORBIDDEN_RESPONSE_KEYS = (
@@ -257,6 +261,114 @@ def test_empty_db_distinguishes_unavailable_and_invalid_queries_fail_cleanly(
     assert asgi_get(app, "/api/facilities", {"facility_type": "invalid"})[0] == 422
     assert asgi_get(app, "/api/medicines", {"risk_tier": "Severe"})[0] == 422
     assert asgi_get(app, "/api/dashboard/overview", {"reference_date": "not-a-date"})[0] == 422
+
+
+def test_supply_assessment_requires_dated_arrivals_before_depletion() -> None:
+    reference_date = date(2026, 6, 26)
+    reference_time = datetime.combine(reference_date, datetime.min.time())
+    purchase_order = PurchaseOrder(
+        order_number="PO-TIMING-01",
+        facility_id="phc-01",
+        medicine_id="amx",
+        supplier_id="supplier-01",
+        ordered_date=reference_date,
+        expected_delivery_date=reference_date + timedelta(days=3),
+        quantity_ordered=20,
+        status="ordered",
+        created_at=reference_time,
+    )
+    dispatched_transfer = StockTransfer(
+        source_facility_id="depot-01",
+        target_facility_id="phc-01",
+        medicine_id="amx",
+        quantity=10,
+        status="in_transit",
+        requested_at=reference_time - timedelta(days=1),
+        authorised_at=reference_time - timedelta(days=1),
+        dispatched_at=reference_time,
+    )
+    undispatched_transfer = StockTransfer(
+        source_facility_id="depot-01",
+        target_facility_id="phc-01",
+        medicine_id="amx",
+        quantity=15,
+        status="authorised",
+        requested_at=reference_time,
+        authorised_at=reference_time,
+    )
+    future_transfer = StockTransfer(
+        source_facility_id="depot-01",
+        target_facility_id="phc-01",
+        medicine_id="amx",
+        quantity=25,
+        status="authorised",
+        requested_at=reference_time + timedelta(days=1),
+        authorised_at=reference_time + timedelta(days=1),
+    )
+
+    summary = assess_incoming_supply(
+        usable_stock=20,
+        daily_rate=10.0,
+        reference_date=reference_date,
+        purchase_orders=[purchase_order],
+        transfers=[dispatched_transfer, undispatched_transfer, future_transfer],
+    )
+
+    assert summary.transfers_on_time == 10
+    assert summary.purchase_orders_after_depletion == 20
+    assert summary.transfers_unverified == 15
+    assert summary.transfers_future_created == 25
+    assert summary.available_before_depletion == 10
+
+
+def test_zero_usable_stock_is_critical_without_demand_evidence(
+    seeded_api_env: tuple[FastAPI, str, Path, sessionmaker[Session]],
+) -> None:
+    app, _db_url, _db_path, factory = seeded_api_env
+    reference_date = settings.snapshot_date
+
+    with factory() as sess:
+        for batch in sess.scalars(
+            select(InventoryBatch).where(
+                InventoryBatch.facility_id == "phc-04",
+                InventoryBatch.medicine_id == "met",
+            )
+        ).all():
+            batch.quantity_on_hand = 0
+            batch.status = "depleted"
+        for event in sess.scalars(
+            select(StockoutEvent).where(
+                StockoutEvent.facility_id == "phc-04",
+                StockoutEvent.medicine_id == "met",
+            )
+        ).all():
+            sess.delete(event)
+        sess.add(
+            StockoutEvent(
+                facility_id="phc-04",
+                medicine_id="met",
+                start_date=reference_date - timedelta(days=27),
+                end_date=reference_date - timedelta(days=1),
+                stockout_days=27,
+                cause="insufficient_evidence",
+                notes="Test-only historical exclusion",
+            )
+        )
+        sess.commit()
+
+    status_code, _, body = asgi_get(app, "/api/stockouts")
+    assert status_code == 200
+    response = StockoutIntelligenceResponse.model_validate(body)
+    item = next(
+        row
+        for row in response.watchlist
+        if row.facility_id == "phc-04" and row.medicine_id == "met"
+    )
+    assert item.usable_stock == 0
+    assert item.trailing_daily_use is None
+    assert item.risk_tier == "Critical"
+    assert "physical supply emergency" in item.explanation
+    assert "Demand estimate unavailable" in item.explanation
 
 
 def test_structured_error_handlers_on_domain_and_database_errors(

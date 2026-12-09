@@ -64,9 +64,10 @@ def list_activity_logs(
     if medicine_id is not None:
         stmt = stmt.where(ActivityLog.medicine_id == medicine_id)
 
-    rows = db.scalars(stmt).all()
-    total = len(rows)
-    sliced = rows[offset : offset + limit]
+    total = db.scalar(
+        select(func.count()).select_from(stmt.order_by(None).subquery())
+    ) or 0
+    sliced = db.scalars(stmt.limit(limit).offset(offset)).all()
     return ActivityLogListResponse(
         total=total,
         limit=limit,

@@ -117,6 +117,7 @@ class ForecastBacktestSeries(StrictSchema):
     test_period_end: date
     training_observation_count: int
     test_observation_count: int
+    paired_observation_count: int
     ml_metrics: BacktestMetrics
     baseline_metrics: BacktestMetrics
     predictions: list[BacktestPrediction]

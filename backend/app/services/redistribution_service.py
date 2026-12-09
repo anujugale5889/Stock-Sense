@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 import math
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -13,6 +13,7 @@ from app.db.models import (
     Facility,
     InventoryBatch,
     Medicine,
+    PurchaseOrder,
     StockTransfer,
     calculate_usable_stock,
 )
@@ -28,7 +29,13 @@ from app.services.procurement_service import (
     DEFAULT_TRANSIT_DAYS,
     TRANSFER_EXPIRY_SAFETY_MARGIN_DAYS,
 )
-from app.services.stock_metrics import ApiDomainError, compute_trailing_uncensored_rates
+from app.services.stock_metrics import (
+    ApiDomainError,
+    IncomingSupplySummary,
+    assess_incoming_supply,
+    compute_trailing_uncensored_rates,
+    describe_incoming_supply,
+)
 
 
 def _to_transfer_out(tr: StockTransfer, *, med_map: dict[str, Medicine]) -> StockTransferOut:
@@ -65,19 +72,42 @@ def get_redistribution_recommendations(
     for b in batches:
         batches_by_key.setdefault((b.facility_id, b.medicine_id), []).append(b)
 
-    pending_in: dict[tuple[str, str], int] = {}
-    for tr in db.scalars(
-        select(StockTransfer).where(StockTransfer.status.in_(("authorised", "in_transit")))
-    ).all():
-        k = (tr.target_facility_id, tr.medicine_id)
-        pending_in[k] = pending_in.get(k, 0) + tr.quantity
+    transfers_by_key: dict[tuple[str, str], list[StockTransfer]] = {}
+    purchase_orders_by_key: dict[tuple[str, str], list[PurchaseOrder]] = {}
+    recommended_out: dict[tuple[str, str], int] = {}
+    for transfer in db.scalars(select(StockTransfer)).all():
+        if transfer.requested_at.date() > reference_date:
+            continue
+        transfers_by_key.setdefault(
+            (transfer.target_facility_id, transfer.medicine_id), []
+        ).append(transfer)
+        if transfer.status == "recommended" or (
+            transfer.status in ("authorised", "in_transit")
+            and (
+                transfer.authorised_at is None
+                or transfer.authorised_at.date() > reference_date
+                or transfer.dispatched_at is None
+                or transfer.dispatched_at.date() > reference_date
+            )
+        ):
+            k_out = (transfer.source_facility_id, transfer.medicine_id)
+            recommended_out[k_out] = (
+                recommended_out.get(k_out, 0) + transfer.quantity
+            )
+    for po in db.scalars(select(PurchaseOrder)).all():
+        purchase_orders_by_key.setdefault((po.facility_id, po.medicine_id), []).append(po)
 
     rates = compute_trailing_uncensored_rates(db, reference_date=reference_date)
+    lot_remaining: dict[int, int] = {
+        b.id: max(0, b.quantity_on_hand - b.quantity_reserved) for b in batches
+    }
     recommendations: list[RedistributionRecommendationItem] = []
 
     for med in med_map.values():
-        # Deficit PHCs below safety_buffer_days
-        deficits: list[tuple[Facility, int, int, float, float, int]] = []
+        # Deficit PHCs below safety_buffer_days sorted most-urgent first
+        deficits: list[
+            tuple[Facility, int, float, float, int, IncomingSupplySummary]
+        ] = []
         for fac in fac_map.values():
             if fac.facility_type != "phc" or not fac.is_active:
                 continue
@@ -90,7 +120,15 @@ def get_redistribution_recommendations(
                 medicine_id=med.id,
                 reference_date=reference_date,
             )
-            pend = pending_in.get((fac.id, med.id), 0)
+            key = (fac.id, med.id)
+            supply = assess_incoming_supply(
+                usable_stock=usable,
+                daily_rate=rate_raw,
+                reference_date=reference_date,
+                purchase_orders=purchase_orders_by_key.get(key, ()),
+                transfers=transfers_by_key.get(key, ()),
+            )
+            pend = supply.available_before_depletion
             cov = (usable + pend) / rate_raw
             if cov < med.safety_buffer_days:
                 transit = DEFAULT_TRANSIT_DAYS.get(fac.id, 1)
@@ -98,44 +136,50 @@ def get_redistribution_recommendations(
                     1,
                     math.ceil(rate_raw * (med.target_coverage_days + transit)) - usable - pend,
                 )
-                deficits.append((fac, usable, pend, rate_raw, cov, need))
+                deficits.append((fac, usable, rate_raw, cov, need, supply))
 
         if not deficits:
             continue
+        deficits.sort(key=lambda item: (item[4], item[0].id))
 
-        # Evaluate eligible donors: district_depot (full unreserved surplus) or PHCs > target_coverage_days
-        for target_fac, t_usable, t_pend, t_rate, t_cov, t_need in deficits:
+        # Track remaining safe donor surplus per (donor_fac, med) across multiple recipient deficits
+        donor_surplus_remaining: dict[str, tuple[int, int, int]] = {}
+        for src_fac in fac_map.values():
+            if not src_fac.is_active:
+                continue
+            src_batches = batches_by_key.get((src_fac.id, med.id), ())
+            src_usable = calculate_usable_stock(
+                src_batches,
+                facility_id=src_fac.id,
+                medicine_id=med.id,
+                reference_date=reference_date,
+            )
+            if src_usable <= 0:
+                continue
+            if src_fac.facility_type == "district_depot":
+                safety_reserve = 0
+            else:
+                src_rate, _ = rates.get((src_fac.id, med.id), (None, 0))
+                if src_rate is None or src_rate <= 0:
+                    continue
+                safety_reserve = math.ceil(src_rate * med.target_coverage_days)
+            already_committed_rec = recommended_out.get((src_fac.id, med.id), 0)
+            surplus = src_usable - safety_reserve - already_committed_rec
+            if surplus > 0:
+                donor_surplus_remaining[src_fac.id] = (src_usable, safety_reserve, surplus)
+
+        for target_fac, t_usable, t_rate, t_cov, t_need, target_supply in deficits:
             transit = DEFAULT_TRANSIT_DAYS.get(target_fac.id, 1)
             min_expiry = reference_date + timedelta(
                 days=transit + TRANSFER_EXPIRY_SAFETY_MARGIN_DAYS
             )
 
-            best_donor: tuple[Facility, int, int, int, InventoryBatch] | None = None
-            for src_fac in fac_map.values():
-                if not src_fac.is_active or src_fac.id == target_fac.id:
+            best_donor: tuple[Facility, int, int, int, InventoryBatch, int] | None = None
+            for src_fac_id, (src_usable, safety_reserve, rem_surplus) in donor_surplus_remaining.items():
+                if src_fac_id == target_fac.id or rem_surplus <= 0:
                     continue
+                src_fac = fac_map[src_fac_id]
                 src_batches = batches_by_key.get((src_fac.id, med.id), ())
-                src_usable = calculate_usable_stock(
-                    src_batches,
-                    facility_id=src_fac.id,
-                    medicine_id=med.id,
-                    reference_date=reference_date,
-                )
-                if src_usable <= 0:
-                    continue
-
-                if src_fac.facility_type == "district_depot":
-                    safety_reserve = 0
-                else:
-                    src_rate, _ = rates.get((src_fac.id, med.id), (None, 0))
-                    if src_rate is None or src_rate <= 0:
-                        continue
-                    # Protect donor PHC up to target_coverage_days before declaring surplus
-                    safety_reserve = math.ceil(src_rate * med.target_coverage_days)
-
-                surplus = src_usable - safety_reserve
-                if surplus <= 0:
-                    continue
 
                 eligible_lots = sorted(
                     [
@@ -143,27 +187,41 @@ def get_redistribution_recommendations(
                         for b in src_batches
                         if b.is_usable_on(reference_date)
                         and b.expiry_date > min_expiry
-                        and (b.quantity_on_hand - b.quantity_reserved) > 0
+                        and lot_remaining.get(b.id, 0) > 0
                     ],
                     key=lambda b: (b.expiry_date, b.received_date, b.id),
                 )
                 if not eligible_lots:
                     continue
                 lot = eligible_lots[0]
-                lot_avail = lot.quantity_on_hand - lot.quantity_reserved
-                transferable = min(surplus, lot_avail, t_need)
+                lot_avail = lot_remaining[lot.id]
+                transferable = min(rem_surplus, lot_avail, t_need)
                 if transferable <= 0:
                     continue
 
-                # Prefer depot first, then largest safe surplus
-                if best_donor is None or (
-                    src_fac.facility_type == "district_depot"
-                    and best_donor[0].facility_type != "district_depot"
-                ):
-                    best_donor = (src_fac, src_usable, safety_reserve, transferable, lot)
+                cand_rank = (
+                    0 if src_fac.facility_type == "district_depot" else 1,
+                    -transferable,
+                    -rem_surplus,
+                    lot.expiry_date,
+                    src_fac.id,
+                )
+                if best_donor is None:
+                    best_donor = (src_fac, src_usable, safety_reserve, transferable, lot, rem_surplus)
+                    best_rank = cand_rank
+                elif cand_rank < best_rank:
+                    best_donor = (src_fac, src_usable, safety_reserve, transferable, lot, rem_surplus)
+                    best_rank = cand_rank
 
             if best_donor is not None:
-                src_fac, src_usable, safety_reserve, rec_qty, lot = best_donor
+                src_fac, src_usable, safety_reserve, rec_qty, lot, rem_surplus = best_donor
+                # Consume allocated units immediately so subsequent deficit PHCs cannot double-count them
+                donor_surplus_remaining[src_fac.id] = (
+                    src_usable,
+                    safety_reserve,
+                    rem_surplus - rec_qty,
+                )
+                lot_remaining[lot.id] = max(0, lot_remaining[lot.id] - rec_qty)
                 recommendations.append(
                     RedistributionRecommendationItem(
                         source_facility_id=src_fac.id,
@@ -176,9 +234,9 @@ def get_redistribution_recommendations(
                         medicine_name=med.name,
                         source_usable_stock=src_usable,
                         source_reserved_buffer=safety_reserve,
-                        source_transferable_units=src_usable - safety_reserve,
+                        source_transferable_units=rem_surplus,
                         target_usable_stock=t_usable,
-                        target_pending_in=t_pend,
+                        target_pending_in=target_supply.pending_transfer_units,
                         target_trailing_daily_use=round(t_rate, 2),
                         target_coverage_days=round(t_cov, 1),
                         recommended_units=rec_qty,
@@ -188,7 +246,9 @@ def get_redistribution_recommendations(
                         safety_margin_days=TRANSFER_EXPIRY_SAFETY_MARGIN_DAYS,
                         explanation=(
                             f"{target_fac.name} is at {t_cov:.1f}d coverage (< {med.safety_buffer_days}d buffer). "
-                            f"{src_fac.name} holds {src_usable} usable units (reserve {safety_reserve}) with FEFO lot "
+                            f"{describe_incoming_supply(target_supply)} "
+                            f"{src_fac.name} has {rem_surplus} unallocated safe surplus units "
+                            f"({src_usable} usable, {safety_reserve} reserve) on FEFO lot "
                             f"{lot.batch_number} expiring {lot.expiry_date.isoformat()} (> {TRANSFER_EXPIRY_SAFETY_MARGIN_DAYS}d margin)."
                         ),
                     )
@@ -229,9 +289,10 @@ def list_transfers(
     if medicine_id is not None:
         stmt = stmt.where(StockTransfer.medicine_id == medicine_id)
 
-    rows = db.scalars(stmt).all()
-    total = len(rows)
-    sliced = rows[offset : offset + limit]
+    total = db.scalar(
+        select(func.count()).select_from(stmt.order_by(None).subquery())
+    ) or 0
+    sliced = db.scalars(stmt.limit(limit).offset(offset)).all()
     return StockTransferListResponse(
         total=total,
         limit=limit,
@@ -249,8 +310,9 @@ def _validate_transfer_feasibility(
     quantity: int,
     reference_date: date,
     error_status: int,
+    exclude_transfer_id: int | None = None,
 ) -> InventoryBatch:
-    """Validate donor FEFO eligible batch stock and donor safety reserve, returning chosen batch."""
+    """Validate donor FEFO eligible batch stock and safety reserve accounting for pending recommended transfers."""
     transit = DEFAULT_TRANSIT_DAYS.get(target_facility_id, 1)
     min_expiry = reference_date + timedelta(days=transit + TRANSFER_EXPIRY_SAFETY_MARGIN_DAYS)
 
@@ -265,6 +327,18 @@ def _validate_transfer_feasibility(
         .order_by(InventoryBatch.expiry_date.asc(), InventoryBatch.received_date.asc(), InventoryBatch.id.asc())
     ).all()
 
+    pending_rec_qty = sum(
+        tr.quantity
+        for tr in db.scalars(
+            select(StockTransfer).where(
+                StockTransfer.source_facility_id == source_facility.id,
+                StockTransfer.medicine_id == medicine.id,
+                StockTransfer.status == "recommended",
+            )
+        ).all()
+        if exclude_transfer_id is None or tr.id != exclude_transfer_id
+    )
+
     chosen_batch = next(
         (b for b in src_batches if (b.quantity_on_hand - b.quantity_reserved) >= quantity),
         None,
@@ -276,6 +350,17 @@ def _validate_transfer_feasibility(
             message=(
                 f"No single active batch at {source_facility.id} has >= {quantity} unreserved units "
                 f"exceeding expiry margin ({min_expiry.isoformat()})."
+            ),
+        )
+
+    total_eligible_unreserved = sum(max(0, b.quantity_on_hand - b.quantity_reserved) for b in src_batches)
+    if total_eligible_unreserved - pending_rec_qty < quantity:
+        raise ApiDomainError(
+            status_code=error_status,
+            code="insufficient_eligible_donor_stock",
+            message=(
+                f"Eligible unreserved stock at {source_facility.id} ({total_eligible_unreserved} units) minus "
+                f"{pending_rec_qty} already-recommended units leaves insufficient capacity for {quantity} units."
             ),
         )
 
@@ -301,13 +386,13 @@ def _validate_transfer_feasibility(
             reference_date=reference_date,
         )
         safety_reserve = math.ceil(src_rate * medicine.target_coverage_days)
-        if src_usable - quantity < safety_reserve:
+        if src_usable - pending_rec_qty - quantity < safety_reserve:
             raise ApiDomainError(
                 status_code=error_status,
                 code="violates_donor_safety_stock",
                 message=(
-                    f"Transfer of {quantity} units would drop {source_facility.id} below its "
-                    f"{safety_reserve}-unit target safety reserve."
+                    f"Transfer of {quantity} units (with {pending_rec_qty} pending recommended) would drop "
+                    f"{source_facility.id} below its {safety_reserve}-unit target safety reserve."
                 ),
             )
     return chosen_batch
@@ -422,6 +507,7 @@ def authorise_transfer(
         quantity=tr.quantity,
         reference_date=reference_date,
         error_status=409,
+        exclude_transfer_id=tr.id,
     )
 
     now_ts = datetime.now(timezone.utc)

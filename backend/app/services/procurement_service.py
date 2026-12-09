@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import math
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -31,17 +31,18 @@ from app.schemas.procurement import (
     SubmitDraftsResponse,
     UpdateDraftRequest,
 )
-from app.services.stock_metrics import ApiDomainError, compute_trailing_uncensored_rates
+from app.services.stock_metrics import (
+    ApiDomainError,
+    DEFAULT_TRANSIT_DAYS,
+    IncomingSupplySummary,
+    assess_incoming_supply,
+    compute_trailing_uncensored_rates,
+    describe_incoming_supply,
+    outstanding_po_quantity,
+)
 
-DEFAULT_TRANSIT_DAYS = {"phc-01": 1, "phc-02": 1, "phc-03": 1, "phc-04": 2}
 TRANSFER_EXPIRY_SAFETY_MARGIN_DAYS = 7
 DEPOT_ID = "depot-01"
-
-
-def _outstanding_po_units(po: PurchaseOrder) -> int:
-    if po.status in ("ordered", "in_transit", "delayed"):
-        return max(0, po.quantity_ordered - (po.quantity_delivered or 0))
-    return 0
 
 
 def _to_draft_out(
@@ -83,34 +84,37 @@ def get_procurement_recommendations(
         if b.facility_id == DEPOT_ID and b.is_usable_on(reference_date):
             depot_batches_by_med.setdefault(b.medicine_id, []).append(b)
 
-    incoming_transfers: dict[tuple[str, str], int] = {}
-    for tr in db.scalars(
-        select(StockTransfer).where(StockTransfer.status.in_(("authorised", "in_transit")))
-    ).all():
-        k = (tr.target_facility_id, tr.medicine_id)
-        incoming_transfers[k] = incoming_transfers.get(k, 0) + tr.quantity
-
-    outstanding_pos: dict[tuple[str, str], int] = {}
+    purchase_orders_by_key: dict[tuple[str, str], list[PurchaseOrder]] = {}
     for po in db.scalars(select(PurchaseOrder)).all():
-        out_qty = _outstanding_po_units(po)
-        if out_qty > 0:
-            k = (po.facility_id, po.medicine_id)
-            outstanding_pos[k] = outstanding_pos.get(k, 0) + out_qty
+        purchase_orders_by_key.setdefault((po.facility_id, po.medicine_id), []).append(po)
+    transfers_by_key: dict[tuple[str, str], list[StockTransfer]] = {}
+    for transfer in db.scalars(select(StockTransfer)).all():
+        transfers_by_key.setdefault(
+            (transfer.target_facility_id, transfer.medicine_id), []
+        ).append(transfer)
 
-    open_draft_by_key = {
-        (d.facility_id, d.medicine_id): d.id
-        for d in db.scalars(
-            select(ProcurementDraftItem).where(ProcurementDraftItem.status == "draft")
-        ).all()
-    }
+    open_drafts = db.scalars(
+        select(ProcurementDraftItem).where(
+            ProcurementDraftItem.status == "draft",
+            ProcurementDraftItem.updated_at
+            < datetime.combine(reference_date + timedelta(days=1), time.min),
+        )
+    ).all()
+    open_draft_by_key = {(d.facility_id, d.medicine_id): d for d in open_drafts}
+    depot_draft_alloc_by_key: dict[tuple[str, str], int] = {}
+    for d in open_drafts:
+        if d.action_type == "redistribution" and d.source_facility_id == DEPOT_ID:
+            k = (d.facility_id, d.medicine_id)
+            depot_draft_alloc_by_key[k] = depot_draft_alloc_by_key.get(k, 0) + d.draft_units
 
     rates = compute_trailing_uncensored_rates(db, reference_date=reference_date)
-    raw_items: list[ProcurementRecommendationItem] = []
+    candidates: list[
+        tuple[float, Facility, Medicine, int, float, IncomingSupplySummary]
+    ] = []
 
     for fac in fac_map.values():
         if fac.facility_type != "phc" or not fac.is_active:
             continue
-        transit_days = DEFAULT_TRANSIT_DAYS.get(fac.id, 1)
         for med in med_map.values():
             key = (fac.id, med.id)
             rate_raw, _obs = rates.get(key, (None, 0))
@@ -123,78 +127,136 @@ def get_procurement_recommendations(
                 medicine_id=med.id,
                 reference_date=reference_date,
             )
-            in_tr = incoming_transfers.get(key, 0)
-            in_po = outstanding_pos.get(key, 0)
-            net_pos = usable + in_tr + in_po
+            supply = assess_incoming_supply(
+                usable_stock=usable,
+                daily_rate=rate_raw,
+                reference_date=reference_date,
+                purchase_orders=purchase_orders_by_key.get(key, ()),
+                transfers=transfers_by_key.get(key, ()),
+            )
+            net_pos = usable + supply.available_before_depletion
             cov = net_pos / rate_raw
             if cov >= med.safety_buffer_days:
                 continue
+            candidates.append((cov, fac, med, usable, rate_raw, supply))
 
-            sup = sup_map[med.preferred_supplier_id]
-            min_expiry = reference_date + timedelta(
-                days=transit_days + TRANSFER_EXPIRY_SAFETY_MARGIN_DAYS
-            )
-            depot_avail = sum(
-                max(0, b.quantity_on_hand - b.quantity_reserved)
+    # Deterministic priority order before sequential depot earmarking (prevents double allocation)
+    candidates.sort(key=lambda item: (item[0], item[1].id, item[2].id))
+    depot_lot_remaining: dict[int, int] = {
+        b.id: max(0, b.quantity_on_hand - b.quantity_reserved)
+        for batches_list in depot_batches_by_med.values()
+        for b in batches_list
+    }
+    # Deduct units already committed to open depot-redistribution drafts in FEFO order
+    for (draft_fac_id, draft_med_id), draft_qty in sorted(depot_draft_alloc_by_key.items()):
+        draft_transit = DEFAULT_TRANSIT_DAYS.get(draft_fac_id, 1)
+        draft_min_exp = reference_date + timedelta(
+            days=draft_transit + TRANSFER_EXPIRY_SAFETY_MARGIN_DAYS
+        )
+        need_deduct = draft_qty
+        for b in sorted(
+            depot_batches_by_med.get(draft_med_id, ()),
+            key=lambda lot: (lot.expiry_date, lot.received_date, lot.id),
+        ):
+            if need_deduct <= 0:
+                break
+            if b.expiry_date > draft_min_exp and depot_lot_remaining.get(b.id, 0) > 0:
+                take = min(need_deduct, depot_lot_remaining[b.id])
+                depot_lot_remaining[b.id] -= take
+                need_deduct -= take
+
+    raw_items: list[ProcurementRecommendationItem] = []
+    for cov, fac, med, usable, rate_raw, supply in candidates:
+        key = (fac.id, med.id)
+        transit_days = DEFAULT_TRANSIT_DAYS.get(fac.id, 1)
+        net_pos = usable + supply.available_before_depletion
+        sup = sup_map[med.preferred_supplier_id]
+        min_expiry = reference_date + timedelta(
+            days=transit_days + TRANSFER_EXPIRY_SAFETY_MARGIN_DAYS
+        )
+        eligible_depot_lots = sorted(
+            [
+                b
                 for b in depot_batches_by_med.get(med.id, ())
-                if b.expiry_date > min_expiry
+                if b.expiry_date > min_expiry and depot_lot_remaining.get(b.id, 0) > 0
+            ],
+            key=lambda b: (b.expiry_date, b.received_date, b.id),
+        )
+        depot_avail = sum(depot_lot_remaining[b.id] for b in eligible_depot_lots)
+        q_red = max(0, math.ceil(rate_raw * (med.target_coverage_days + transit_days)) - net_pos)
+        q_po = max(
+            0,
+            math.ceil(
+                rate_raw
+                * (med.target_coverage_days + sup.expected_lead_time_days + transit_days)
             )
-            q_red = max(0, math.ceil(rate_raw * (med.target_coverage_days + transit_days)) - net_pos)
-            q_po = max(
-                0,
-                math.ceil(
-                    rate_raw
-                    * (med.target_coverage_days + sup.expected_lead_time_days + transit_days)
-                )
-                - net_pos,
-            )
-            if q_red > 0 and depot_avail >= q_red:
-                action_type = "redistribution"
-                source_fac = DEPOT_ID
-                rec_units = min(999_999, q_red)
-                reason = (
-                    f"Net position ({net_pos} units; {cov:.1f}d coverage) is below {med.safety_buffer_days}d buffer; "
-                    f"depot has {depot_avail} eligible units to replenish to {med.target_coverage_days}d target."
-                )
-            elif q_po > 0:
-                action_type = "purchase"
-                source_fac = None
-                rec_units = min(999_999, q_po)
-                reason = (
-                    f"Net position ({net_pos} units; {cov:.1f}d coverage) is below {med.safety_buffer_days}d buffer "
-                    f"and depot eligible stock ({depot_avail}) cannot cover {q_red} units; supplier PO via {sup.name} "
-                    f"accounts for {sup.expected_lead_time_days}d lead time."
-                )
-            else:
-                continue
+            - net_pos,
+        )
+        existing_draft = open_draft_by_key.get(key)
+        draft_prefix = (
+            f"Open draft #{existing_draft.id} ({existing_draft.draft_units} units) pending submission. "
+            if existing_draft is not None
+            else ""
+        )
 
-            raw_items.append(
-                ProcurementRecommendationItem(
-                    facility_id=fac.id,
-                    facility_code=fac.code,
-                    facility_name=fac.name,
-                    medicine_id=med.id,
-                    medicine_name=med.name,
-                    category=med.category,
-                    supplier_id=sup.id,
-                    supplier_name=sup.name,
-                    expected_lead_time_days=sup.expected_lead_time_days,
-                    action_type=action_type,  # type: ignore[arg-type]
-                    source_facility_id=source_fac,
-                    usable_stock=usable,
-                    incoming_transfer_units=in_tr,
-                    outstanding_po_units=in_po,
-                    net_position=net_pos,
-                    trailing_daily_use=round(rate_raw, 2),
-                    coverage_days=round(cov, 1),
-                    safety_buffer_days=med.safety_buffer_days,
-                    target_coverage_days=med.target_coverage_days,
-                    recommended_units=rec_units,
-                    depot_available_units=depot_avail,
-                    explanation=reason,
-                    existing_draft_id=open_draft_by_key.get(key),
-                )
+        if q_red > 0 and depot_avail >= q_red:
+            action_type = "redistribution"
+            source_fac = DEPOT_ID
+            rec_units = min(999_999, q_red)
+            # Earmark depot units across eligible FEFO lots only for this selected redistribution
+            to_reserve = rec_units
+            for b in eligible_depot_lots:
+                if to_reserve <= 0:
+                    break
+                take = min(to_reserve, depot_lot_remaining[b.id])
+                depot_lot_remaining[b.id] -= take
+                to_reserve -= take
+            reason = (
+                f"{draft_prefix}Net position ({net_pos} units; {cov:.1f}d coverage) is below "
+                f"{med.safety_buffer_days}d buffer; {describe_incoming_supply(supply)} "
+                f"Unallocated eligible depot stock ({depot_avail} units) covers replenishment "
+                f"to {med.target_coverage_days}d target."
             )
+        elif q_po > 0:
+            action_type = "purchase"
+            source_fac = None
+            rec_units = min(999_999, q_po)
+            reason = (
+                f"{draft_prefix}Net position ({net_pos} units; {cov:.1f}d coverage) is below "
+                f"{med.safety_buffer_days}d buffer; {describe_incoming_supply(supply)} "
+                f"Remaining eligible depot stock ({depot_avail}) cannot cover {q_red} units; "
+                f"supplier PO via {sup.name} accounts for {sup.expected_lead_time_days}d lead time."
+            )
+        else:
+            continue
+
+        raw_items.append(
+            ProcurementRecommendationItem(
+                facility_id=fac.id,
+                facility_code=fac.code,
+                facility_name=fac.name,
+                medicine_id=med.id,
+                medicine_name=med.name,
+                category=med.category,
+                supplier_id=sup.id,
+                supplier_name=sup.name,
+                expected_lead_time_days=sup.expected_lead_time_days,
+                action_type=action_type,  # type: ignore[arg-type]
+                source_facility_id=source_fac,
+                usable_stock=usable,
+                incoming_transfer_units=supply.pending_transfer_units,
+                outstanding_po_units=supply.outstanding_purchase_order_units,
+                net_position=net_pos,
+                trailing_daily_use=round(rate_raw, 2),
+                coverage_days=round(cov, 1),
+                safety_buffer_days=med.safety_buffer_days,
+                target_coverage_days=med.target_coverage_days,
+                recommended_units=rec_units,
+                depot_available_units=depot_avail,
+                explanation=reason,
+                existing_draft_id=existing_draft.id if existing_draft is not None else None,
+            )
+        )
 
     raw_items.sort(key=lambda r: (r.coverage_days, r.facility_id, r.medicine_id))
     return ProcurementRecommendationsResponse(
@@ -463,9 +525,10 @@ def list_purchase_orders(
     if status is not None:
         stmt = stmt.where(PurchaseOrder.status == status)
 
-    rows = db.scalars(stmt).all()
-    total = len(rows)
-    sliced = rows[offset : offset + limit]
+    total = db.scalar(
+        select(func.count()).select_from(stmt.order_by(None).subquery())
+    ) or 0
+    sliced = db.scalars(stmt.limit(limit).offset(offset)).all()
     return PurchaseOrderListResponse(
         total=total,
         limit=limit,
@@ -485,7 +548,7 @@ def list_purchase_orders(
                 actual_delivery_date=po.actual_delivery_date,
                 quantity_ordered=po.quantity_ordered,
                 quantity_delivered=po.quantity_delivered,
-                outstanding_quantity=_outstanding_po_units(po),
+                outstanding_quantity=outstanding_po_quantity(po),
                 status=po.status,
                 created_at=po.created_at,
             )

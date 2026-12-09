@@ -52,7 +52,7 @@ Primary health centres and regional medical depots operate under tight supply ma
 
 ## Workspaces
 
-Eight operational workspaces backed directly by live FastAPI endpoints ([router.py](backend/app/api/router.py)) and a unified typed client ([client.ts](src/api/client.ts)), paired with Command Palette navigation (`Ctrl/Cmd + K`), first-time display-name personalization, and four curated visual themes:
+Eight operational workspaces backed directly by live FastAPI endpoints ([router.py](backend/app/api/router.py)) and a unified client ([client.ts](src/api/client.ts)) that validates response shapes and reports export failures, paired with Command Palette navigation (`Ctrl/Cmd + K`), first-time display-name personalization, and four curated visual themes:
 
 | Workspace | Operational Capabilities | Primary Endpoints |
 | :--- | :--- | :--- |
@@ -108,7 +108,8 @@ flowchart LR
 ### Conservative Baseline Demand Estimation
 - **Operational Eligibility Heuristics**: Evaluates trailing 28-day PHC dispensing rates while excluding district depots (zero direct dispensing), days with `usable_closing_stock <= 0`, active `StockoutEvent` intervals, and post-stockout boundary days.
 - **Residual Censoring Honesty**: Results are explicitly labeled as **operational baseline estimates** rather than true latent demand, returning `accuracy_evaluated: false`, `is_stale_snapshot` staleness warnings past `2026-06-26`, and `"insufficient_evidence"` whenever fewer than 3 eligible observations exist.
-- **Historical ML Backtest** (`GET /api/forecast/backtest`): A deterministic NumPy ridge-regression model uses eligible lag-1/2/7 dispensing, a lagged 7-observation mean, and weekday seasonality. Per medicine/facility series with at least 30 eligible observations, the oldest 80% is training data and the newest 20% is a rolling one-step test period; forecasts are evaluated against the operational trailing 28-calendar-day eligible mean. The response includes forecast/actual values, periods, MAE, RMSE, and MAPE; MAPE excludes and counts zero-demand targets. Results are labeled **HISTORICAL BACKTEST ON SIMULATED DATA** and are not real-world clinical or hospital validation. This read-only endpoint does not access or modify ground-truth artifacts or historical records.
+- **Historical ML Backtest** (`GET /api/forecast/backtest`): A deterministic NumPy ridge-regression model uses eligible lag-1/2/7 dispensing, a lagged 7-observation mean, and weekday seasonality. Per medicine/facility series with at least 30 eligible observations, the oldest 80% is training data and the newest 20% is a rolling one-step test period; forecasts are evaluated against the operational trailing 28-calendar-day eligible mean. ML and baseline metrics use the same paired test dates, with the paired observation count returned explicitly. MAPE excludes and counts zero-demand targets. Results are labeled **HISTORICAL BACKTEST ON SIMULATED DATA** and are not real-world clinical or hospital validation. This read-only endpoint does not access or modify ground-truth artifacts or historical records.
+- **Dated Incoming Supply**: Purchase orders are credited only when their expected delivery date precedes estimated depletion. Transfers require an authorization and dispatch timestamp; arrival is estimated from destination transit days, and overdue, late, same-day, and unverified units do not reduce shortage risk. Cancellation/rejection timestamps and transfer arrival timestamps are not stored, so historical state for those transitions cannot be reconstructed; explanations call out this limitation.
 - **Point-in-Time Stockout Attribution**: Episodes attribute root causes (`supplier_delay`, `under_order`, `expiry_quarantine`, `demand_spike`, `insufficient_evidence`) strictly using state observable at episode opening (`open_start`), preventing future-data leakage.
 
 ### Human-in-the-Loop Controls
@@ -168,6 +169,11 @@ $env:STOCK_SENSE_READ_ONLY_MODE='true'
 Start the frontend Vite server (`http://localhost:8443`) in a second terminal:
 
 ```powershell
+# No API URL defaults to deterministic Demo Mode; data is simulated and remains local.
+npm run dev -- --port 8443
+
+# To use a running backend instead, set this before starting Vite:
+$env:VITE_API_BASE_URL='http://127.0.0.1:8000'
 npm run dev -- --port 8443
 ```
 
@@ -190,12 +196,12 @@ Set-Location ..; npx tsc --noEmit; npm run build
 
 | Verification Check | Latest Verified Result | Scope / Notes |
 | :--- | :--- | :--- |
-| `pytest -v` ([tests/](backend/tests)) | **54 passed** (`87.31s`) | Constraints, migrations `0002`/`0003`, determinism, GT isolation, API contracts, security middleware. |
-| `npx tsc --noEmit` | **Exit `0`** | Strict TypeScript validation across `src/` and [vite.config.ts](vite.config.ts). |
-| `npm run build` | **Exit `0`** (`471ms`) | Vite 8.1.7 production build (`24 modules`, sourcemaps disabled, clean [robots.txt](public/robots.txt)). |
-| `app.data_gen.pipeline verify` | **`verified: true`** | Alembic `0003_operational_inventory_ledger`, `PRAGMA integrity_check: ok`, `10,800` GT CSV rows verified. |
-| Dependency Audits | **0 known issues** | `corepack pnpm audit` clean; `pip check` clean (`pip-audit` not installed). |
-| Live Chromium E2E | **Pending manual check** | Local FastAPI + Vite HTTP serving verified (`200`); interactive Chrome DevTools automation blocked by missing `DevToolsActivePort`. |
+| Backend test suite | **61 passed** (`86.51s`) | Disposable SQLite tests covering migrations, API contracts, date-aware supply, paired backtest evaluation, security middleware, and data isolation. |
+| `tsc --noEmit` | **Exit `0`** | Strict TypeScript validation across `src/` and [vite.config.ts](vite.config.ts). |
+| `npm run build` | **Exit `0`** (`1.10s`) | Vite 8.1.7 production build (`25 modules`, sourcemaps disabled). |
+| Demo Mode browser smoke check | **Passed** | All eight routes loaded with the simulated-data banner; first-run welcome dialog retained focus on Escape, showed validation feedback, and returned focus to main content after submit. |
+| `app.data_gen.pipeline verify` | **Not run during this change** | The operational database and ground-truth artifacts were not modified. |
+| Dependency audits | **Not run during this change** | No dependencies were installed or changed. |
 
 ---
 
@@ -219,7 +225,7 @@ Genuine theme-matched squircle logos shipped in [public/logos/](public/logos):
 ## Responsible Use, Project Status & Attribution
 
 - **Responsible-Use Disclaimer**: STOCK SENSE is an operational decision-support prototype built around a synthetic multi-facility supply dataset (`2026-06-26` snapshot). All demand estimates, risk classifications, replenishment recommendations, and transfer suggestions require verification by qualified pharmacy and supply-chain personnel before any clinical or financial action.
-- **Project Status**: Core backend APIs, database migrations (`0001`–`0003`), security hardening, frontend workspace integration, custom branding, and automated verification (`54/54` backend tests, `tsc`, `vite build`) are complete locally; visual browser walkthrough and production multi-user auth/Redis rate limiting remain prior to public hosting.
+- **Project Status**: Core backend APIs, database migrations (`0001`–`0003`), security hardening, frontend workspace integration, custom branding, and automated verification (61 backend tests, TypeScript, production build) are complete locally; production multi-user authentication, shared rate limiting, and operational database migration remain prerequisites for public hosting.
 - **Maintainer & Institution**: Authored and maintained by **Anuj Ugale** (independent engineering project; no external institutional affiliation claimed).
 - **Copyright**: Copyright © 2026 **Anuj Ugale**. All rights reserved.
 

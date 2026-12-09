@@ -333,6 +333,55 @@ export default function Chart({
             : `${horizonDays}-day baseline projection`}
         </button>
       </div>
+      <details className="chart-data-alternative">
+        <summary>View chart data as a table</summary>
+        <div
+          className="chart-data-scroll table-scroll"
+          tabIndex={0}
+          role="region"
+          aria-label="Consumption and baseline forecast data"
+        >
+          <table>
+            <caption className="sr-only">
+              Historical consumption observations and baseline forecast values.
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Date</th>
+                <th scope="col">Series</th>
+                <th scope="col">Units</th>
+                <th scope="col">Eligibility / range</th>
+              </tr>
+            </thead>
+            <tbody>
+              {historicalSeries.map((point) => (
+                <tr key={`actual-${point.date}`}>
+                  <td>{formatDate(point.date)}</td>
+                  <td>Operational dispensed</td>
+                  <td>{formatNumber(point.units_dispensed)}</td>
+                  <td>
+                    {point.is_eligible_baseline_obs
+                      ? "Eligible"
+                      : (point.exclusion_reason?.replace(/_/g, " ") ?? "Excluded")}
+                  </td>
+                </tr>
+              ))}
+              {forecastSeries.map((point) => (
+                <tr key={`forecast-${point.date}`}>
+                  <td>{formatDate(point.date)}</td>
+                  <td>Baseline forecast</td>
+                  <td>{formatNumber(Math.round(point.predicted_units))}</td>
+                  <td>
+                    {point.lower_bound === null || point.upper_bound === null
+                      ? "Range unavailable"
+                      : `${formatNumber(Math.round(point.lower_bound))} - ${formatNumber(Math.round(point.upper_bound))}`}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
     </div>
   );
 }
