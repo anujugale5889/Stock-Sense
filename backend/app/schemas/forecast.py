@@ -81,3 +81,61 @@ class ForecastResponse(StrictSchema):
     limitations: list[str]
     historical_series: list[ConsumptionPoint]
     forecast_series: list[ForecastPoint]
+
+
+class BacktestPrediction(StrictSchema):
+    """Observed target and competing forecasts for one historical test date."""
+
+    date: date
+    actual_units: int
+    ml_predicted_units: float
+    baseline_predicted_units: float | None
+
+
+class BacktestMetrics(StrictSchema):
+    """Forecast metrics with MAPE restricted to non-zero actual demand."""
+
+    mae: float | None
+    rmse: float | None
+    mape: float | None
+    evaluated_observation_count: int
+    mape_observation_count: int
+    excluded_zero_demand_cases: int
+
+
+class ForecastBacktestSeries(StrictSchema):
+    """Chronologically separated ML and operational baseline result for one series."""
+
+    facility_id: str
+    facility_name: str
+    medicine_id: str
+    medicine_name: str
+    model_name: str
+    training_period_start: date
+    training_period_end: date
+    test_period_start: date
+    test_period_end: date
+    training_observation_count: int
+    test_observation_count: int
+    ml_metrics: BacktestMetrics
+    baseline_metrics: BacktestMetrics
+    predictions: list[BacktestPrediction]
+
+
+class ForecastBacktestResponse(StrictSchema):
+    """Backtest results explicitly scoped to simulated historical operational data."""
+
+    label: Literal["HISTORICAL BACKTEST ON SIMULATED DATA"] = (
+        "HISTORICAL BACKTEST ON SIMULATED DATA"
+    )
+    methodology: Literal["ridge_regression_rolling_one_step"] = (
+        "ridge_regression_rolling_one_step"
+    )
+    reference_date: date
+    history_start_date: date
+    history_end_date: date
+    minimum_observations_required: int
+    eligible_series_count: int
+    skipped_series_count: int
+    limitations: list[str]
+    series: list[ForecastBacktestSeries]

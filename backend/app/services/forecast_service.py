@@ -276,9 +276,33 @@ def compute_operational_baseline_forecast(
             for d, v in pts:
                 daily_scope_totals[d] = daily_scope_totals.get(d, 0) + v
 
+    # Empirical historical comparison over requested history_days window (PHC dispensing only)
+    hist_raw_by_day: dict[date, int] = {}
+    hist_elig_by_day: dict[date, int] = {}
+    hist_elig_series: dict[tuple[str, str], list[int]] = {}
+    for r, eligible, _reason in assessed:
+        if r.date < history_start or fac_types.get(r.facility_id) != "phc":
+            continue
+        hist_raw_by_day[r.date] = hist_raw_by_day.get(r.date, 0) + int(r.units_dispensed)
+        if eligible:
+            hist_elig_by_day[r.date] = hist_elig_by_day.get(r.date, 0) + int(r.units_dispensed)
+            hist_elig_series.setdefault((r.facility_id, r.medicine_id), []).append(
+                int(r.units_dispensed)
+            )
+
+    hist_raw_mean = (
+        round(sum(hist_raw_by_day.values()) / len(hist_raw_by_day), 2) if hist_raw_by_day else None
+    )
+    hist_elig_mean = (
+        round(sum(hist_elig_by_day.values()) / len(hist_elig_by_day), 2)
+        if hist_elig_by_day
+        else None
+    )
+
     forecast_start = eff_ref + timedelta(days=1)
     forecast_end = eff_ref + timedelta(days=horizon_days)
     limitations = [
+        "Operational baseline estimate only (not an AI/ML prediction): projects trailing 28-day eligible PHC dispensing mean across the requested horizon without fabricated confidence claims.",
         RESIDUAL_CENSORING_NOTE,
         "Accuracy is NOT evaluated operationally (accuracy_evaluated=false) because true latent demand on stockout days is unobserved.",
     ]
@@ -351,6 +375,13 @@ def compute_operational_baseline_forecast(
         )
 
     baseline_daily = round(sum(eligible_series_rates.values()), 2)
+    if hist_raw_mean is not None and hist_elig_mean is not None:
+        delta_pct = round(((baseline_daily - hist_elig_mean) / hist_elig_mean) * 100.0, 1) if hist_elig_mean > 0 else 0.0
+        sign = "+" if delta_pct > 0 else ""
+        limitations.append(
+            f"Historical comparison ({history_days}d window): unadjusted raw mean was {hist_raw_mean:.1f} units/day vs. "
+            f"{hist_elig_mean:.1f} units/day across eligible days ({sign}{delta_pct:.1f}% vs. 28d operational baseline {baseline_daily:.1f}/day)."
+        )
 
     # Weekday adjustment indices only if >= 14 eligible observations exist across scope
     total_obs_count = sum(len(v) for v in weekday_totals.values())
