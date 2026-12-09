@@ -6,7 +6,13 @@ import { formatNumber, type Theme } from "./workspace";
 export function Logo({ theme = "emerald-dark" }: { theme?: Theme }) {
   return (
     <span className="brand-mark" aria-hidden="true">
-      <img src={`/logos/${theme}.png`} alt="" width={42} height={42} decoding="async" />
+      <img
+        src={`${import.meta.env.BASE_URL}logos/${theme}.png`}
+        alt=""
+        width={42}
+        height={42}
+        decoding="async"
+      />
     </span>
   );
 }

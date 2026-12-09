@@ -10,7 +10,9 @@ import {
   useState,
 } from "react";
 import type { FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
-import { api, ApiClientError } from "./api/client";
+import { api, ApiClientError, isDemoMode, setDemoMode as persistDemoMode } from "./api/client";
+import { CAN_USE_LIVE_API } from "./api/config";
+import { resetDemoStore } from "./demo/demoEngine";
 import type {
   ActivityLogOut,
   DashboardOverviewResponse,
@@ -27,6 +29,7 @@ import type {
 import Icon from "./Icon";
 import { Action, Badge, Empty, Logo, Modal } from "./ui";
 import {
+  addDaysIso,
   daysFromSnapshot,
   formatDate,
   formatDateTime,
@@ -36,6 +39,7 @@ import {
   navigation,
   saveDisplayName,
   themes,
+  todayIsoDate,
 } from "./workspace";
 import type { Page, Theme } from "./workspace";
 
@@ -46,6 +50,7 @@ const storageKey = "stock-sense-theme";
 
 export interface LiveUpdate {
   id: string;
+  preferenceKey: string;
   icon: "alert" | "clock" | "trend";
   tone: "critical" | "medium" | "high";
   title: string;
@@ -320,6 +325,7 @@ function Header({
   freshness,
   loadError,
   readOnlyMode,
+  demoMode,
   snapshotDate,
   liveUpdates,
   read,
@@ -335,6 +341,7 @@ function Header({
   freshness: number | null;
   loadError: string | null;
   readOnlyMode: boolean;
+  demoMode: boolean;
   snapshotDate?: string;
   liveUpdates: LiveUpdate[];
   read: string[];
@@ -346,7 +353,7 @@ function Header({
   const initials = getInitials(displayName);
   const [popover, setPopover] = useState<Popover>(null);
   const root = useRef<HTMLDivElement>(null);
-  const notifications = liveUpdates.filter((x) => preferences[x.id] !== false);
+  const notifications = liveUpdates.filter((x) => preferences[x.preferenceKey] !== false);
   const unread = notifications.filter((x) => !read.includes(x.id));
   useEffect(() => {
     if (!popover) return;
@@ -402,25 +409,35 @@ function Header({
             <span>Ctrl</span> K
           </kbd>
         </button>
-        <span
-          className="freshness"
-          title={
-            loadError
-              ? loadError
+        {demoMode ? (
+          <span
+            className="freshness demo-pill"
+            title="Demo Mode active — displaying deterministic simulated supply intelligence"
+          >
+            <i />
+            DEMO MODE
+          </span>
+        ) : (
+          <span
+            className={`freshness${loadError ? " is-offline" : ""}`}
+            title={
+              loadError
+                ? loadError
+                : freshness
+                  ? `Snapshot ${snapshotDate ?? "ready"} checked at ${new Date(freshness).toLocaleTimeString()}${readOnlyMode ? " (Read-only DB)" : ""}`
+                  : "Connecting to Stock Sense backend..."
+            }
+          >
+            <i />
+            {loadError
+              ? "API offline"
               : freshness
-                ? `Snapshot ${snapshotDate ?? "2026-06-26"} checked at ${new Date(freshness).toLocaleTimeString()}${readOnlyMode ? " (Read-only DB)" : ""}`
-                : "Connecting to Stock Sense backend..."
-          }
-        >
-          <i />
-          {loadError
-            ? "API offline"
-            : freshness
-              ? readOnlyMode
-                ? "Verified (RO)"
-                : "API connected"
-              : "Connecting..."}
-        </span>
+                ? readOnlyMode
+                  ? "Verified (RO)"
+                  : "API connected"
+                : "Connecting..."}
+          </span>
+        )}
         <div className="popover-anchor">
           <button
             className="icon-button"
@@ -467,7 +484,7 @@ function Header({
             <div className="popover notification-popover">
               <div className="popover-head">
                 <div>
-                  <span className="eyebrow">NOTIFICATION CENTRE</span>
+                  <span className="eyebrow">NOTIFICATION CENTER</span>
                   <h2>Supply updates</h2>
                 </div>
                 <button
@@ -502,8 +519,12 @@ function Header({
                 ))
               ) : (
                 <Empty
-                  title="No updates to show"
-                  text="Enable notification categories in Settings."
+                  title={loadError ? "Supply updates unavailable" : "No updates to show"}
+                  text={
+                    loadError
+                      ? "Reconnect to the operational backend to load current supply updates."
+                      : "Enable notification categories in Settings."
+                  }
                 />
               )}
             </div>
@@ -554,11 +575,13 @@ function Header({
 
 function Search({
   medicines,
+  unavailable,
   close,
   go,
   openMedicine,
 }: {
   medicines: MedicineNetworkSummary[];
+  unavailable: boolean;
   close: () => void;
   go: (page: Page) => void;
   openMedicine: (id: string) => void;
@@ -648,7 +671,14 @@ function Search({
             </button>
           ))
         ) : (
-          <Empty title="No results" text="Try a medicine name, batch number, or workspace name." />
+          <Empty
+            title={unavailable ? "Operational search unavailable" : "No results"}
+            text={
+              unavailable
+                ? "Medicine and batch search is unavailable until the backend reconnects. You can still search workspace names."
+                : "Try a medicine name, batch number, or workspace name."
+            }
+          />
         )}
       </div>
       <div className="search-footer" aria-hidden="true">
@@ -833,21 +863,40 @@ function ReceiveStock({
     event.preventDefault();
     if (submitting) return;
     const data = new FormData(event.currentTarget);
+    const facilityId = String(data.get("facility_id") || "").trim();
+    const medicineId = String(data.get("medicine_id") || "").trim();
+    const batchNumber = String(data.get("batch_number") || "").trim();
+    const expiryDate = String(data.get("expiry_date") || "").trim();
+    const receivedDate = String(data.get("received_date") || referenceDate).trim();
     const units = Number(data.get("units"));
+
+    if (!facilityId || !medicineId) {
+      setError("Please select both a receiving facility and medicine.");
+      return;
+    }
+    if (!batchNumber || batchNumber.length > 40) {
+      setError("Batch number is required (1–40 characters).");
+      return;
+    }
     if (!Number.isInteger(units) || units <= 0 || units > 999999) {
       setError("Units must be a whole number between 1 and 999,999.");
       return;
     }
+    if (expiryDate && receivedDate && expiryDate <= receivedDate) {
+      setError("Expiry date must be later than the receipt date.");
+      return;
+    }
+
     setSubmitting(true);
     setError(null);
     try {
       await receive({
-        facility_id: String(data.get("facility_id")),
-        medicine_id: String(data.get("medicine_id")),
-        batch_number: String(data.get("batch_number") || "").trim() || undefined,
-        expiry_date: String(data.get("expiry_date") || "").trim() || undefined,
+        facility_id: facilityId,
+        medicine_id: medicineId,
+        batch_number: batchNumber,
+        expiry_date: expiryDate || undefined,
         units,
-        received_date: String(data.get("received_date") || referenceDate),
+        received_date: receivedDate || referenceDate,
         reference_code: String(data.get("reference_code") || "").trim() || undefined,
         notes: String(data.get("notes") || "").trim() || undefined,
         recorded_by: operatorName,
@@ -861,6 +910,7 @@ function ReceiveStock({
   }
 
   const defaultBatch = `GRN-${referenceDate.replace(/-/g, "").slice(2)}`;
+  const defaultExpiry = addDaysIso(referenceDate, 365);
 
   return (
     <Modal title="Receive stock" eyebrow="OPERATIONAL LEDGER" close={close}>
@@ -868,11 +918,25 @@ function ReceiveStock({
         Records a validated batch receipt into the inventory ledger. Historical daily consumption
         is never altered.
       </p>
-      {error && <p className="muted error-inline">{error}</p>}
-      <form className="receive-form" onSubmit={submit}>
+      {error && (
+        <p className="muted error-inline" role="alert">
+          {error}
+        </p>
+      )}
+      {(!facilities.length || !medicines.length) && (
+        <p className="muted" role="status">
+          A facility and medicine list are required before a receipt can be recorded.
+        </p>
+      )}
+      <form className="receive-form" onSubmit={submit} noValidate>
         <label>
           Receiving facility
-          <select data-initial-focus name="facility_id" className="control">
+          <select data-initial-focus name="facility_id" className="control" defaultValue={facilities[0]?.id ?? ""} required>
+            {!facilities.length && (
+              <option value="" disabled>
+                No facilities available
+              </option>
+            )}
             {facilities.map((f) => (
               <option value={f.id} key={f.id}>
                 {f.code} · {f.name}
@@ -882,7 +946,12 @@ function ReceiveStock({
         </label>
         <label>
           Medicine
-          <select name="medicine_id" className="control">
+          <select name="medicine_id" className="control" defaultValue={medicines[0]?.id ?? ""} required>
+            {!medicines.length && (
+              <option value="" disabled>
+                No medicines available
+              </option>
+            )}
             {medicines.map((m) => (
               <option value={m.id} key={m.id}>
                 {m.name} ({m.category})
@@ -907,7 +976,7 @@ function ReceiveStock({
             name="expiry_date"
             type="date"
             className="control"
-            defaultValue="2027-06-30"
+            defaultValue={defaultExpiry}
           />
         </label>
         <label>
@@ -929,7 +998,7 @@ function ReceiveStock({
             name="reference_code"
             type="text"
             className="control"
-            placeholder="e.g. GRN-2026-014"
+            placeholder="e.g. GRN-YYYY-014"
             maxLength={64}
           />
         </label>
@@ -945,7 +1014,12 @@ function ReceiveStock({
         </label>
         <div className="modal-actions">
           <Action onClick={close}>Cancel</Action>
-          <Action primary type="submit" icon="check" disabled={submitting}>
+          <Action
+            primary
+            type="submit"
+            icon="check"
+            disabled={submitting || !facilities.length || !medicines.length}
+          >
             {submitting ? "Recording..." : "Record receipt"}
           </Action>
         </div>
@@ -1091,7 +1165,7 @@ type Overlay =
   | { type: "confirm"; title: string; copy: string; run: () => void | Promise<void> };
 
 export default function App() {
-  const [page, setPage] = useState<Page>("overview");
+  const [page, setPage] = useState<Page>(hashPage);
   const [selection, setSelection] = useState<string>();
   const [theme, setThemeState] = useState(initialTheme);
   const [displayName, setDisplayNameState] = useState<string | null>(loadSavedDisplayName);
@@ -1116,6 +1190,7 @@ export default function App() {
   const [drafts, setDrafts] = useState<ProcurementDraftOut[]>([]);
   const [activityLogs, setActivityLogs] = useState<ActivityLogOut[]>([]);
   const [settingsInfo, setSettingsInfo] = useState<SettingsInfoResponse | null>(null);
+  const [demoMode, setDemoModeState] = useState<boolean>(isDemoMode);
   const [freshness, setFreshness] = useState<number | null>(null);
   const [dataVersion, setDataVersion] = useState(0);
 
@@ -1168,10 +1243,19 @@ export default function App() {
       setSettingsInfo(cfg);
       setFreshness(Date.now());
       setReady(true);
-      if (notify) toast("Operational snapshot verified from backend");
+      if (notify) toast(isDemoMode() ? "Simulated Demo Mode data refreshed" : "Operational snapshot verified from backend");
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       const msg = err instanceof Error ? err.message : "Failed to load operational backend data.";
+      setOverview(null);
+      setSnapshotStatus(null);
+      setFacilities([]);
+      setMedicines([]);
+      setSuppliers([]);
+      setDrafts([]);
+      setActivityLogs([]);
+      setSettingsInfo(null);
+      setFreshness(null);
       setCoreError(msg);
       setReady(true);
       if (notify) toast(msg);
@@ -1179,6 +1263,18 @@ export default function App() {
       setCoreLoading(false);
     }
   }, [toast]);
+
+  const toggleDemoMode = useCallback(
+    async (enabled: boolean) => {
+      const next = persistDemoMode(enabled);
+      setDemoModeState(next);
+      setCoreError(null);
+      if (next) resetDemoStore();
+      await loadCoreData(undefined, true);
+      setDataVersion((v) => v + 1);
+    },
+    [loadCoreData],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1201,7 +1297,8 @@ export default function App() {
         const isExpiry = a.kind === "near_expiry" || a.kind === "quarantined_batch";
         const isDelayedPo = a.kind === "delayed_purchase_order";
         items.push({
-          id: isExpiry ? "expiry" : "risk",
+          id: `alert-${a.id}`,
+          preferenceKey: isExpiry ? "expiry" : "risk",
           icon: isExpiry ? "clock" : "alert",
           tone: a.severity === "Critical" ? "critical" : a.severity === "High" ? "high" : "medium",
           title: a.title,
@@ -1215,6 +1312,7 @@ export default function App() {
     if (settingsInfo) {
       items.push({
         id: "forecast",
+        preferenceKey: "forecast",
         icon: "trend",
         tone: "high",
         title: `Historical snapshot baseline (${settingsInfo.snapshot_date})`,
@@ -1331,10 +1429,6 @@ export default function App() {
   }, [message]);
 
   useEffect(() => {
-    // Reload always opens Overview cleanly
-    if (location.hash && location.hash !== "#overview") {
-      history.replaceState(null, "", "#overview");
-    }
     const route = () => {
       setPage(hashPage());
       setSelection(undefined);
@@ -1481,6 +1575,7 @@ export default function App() {
           freshness={freshness}
           loadError={coreError}
           readOnlyMode={Boolean(settingsInfo?.read_only_mode)}
+          demoMode={demoMode}
           snapshotDate={snapshotStatus?.snapshot_date}
           liveUpdates={liveUpdates}
           read={read}
@@ -1497,6 +1592,34 @@ export default function App() {
           onPointerMove={updateTilt}
           onPointerOut={clearTilt}
         >
+          {demoMode && (
+            <div className="mode-banner" role="status">
+              <div>
+                <span className="badge tone-medium">
+                  <i /> DEMO MODE — SIMULATED DATA
+                </span>
+                <span>
+                  — SIMULATED DATA · All 8 views and actions run locally in memory ({snapshotStatus?.snapshot_date ?? todayIsoDate()}).
+                </span>
+              </div>
+              <div className="panel-actions">
+                <button
+                  className="text-button"
+                  onClick={() => {
+                    resetDemoStore();
+                    void refreshAll(true);
+                  }}
+                >
+                  Reset demo
+                </button>
+                {CAN_USE_LIVE_API && (
+                  <button className="text-button" onClick={() => void toggleDemoMode(false)}>
+                    Try Live API
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           <WorkspaceBoundary onError={markReady}>
             <Suspense fallback={<Skeleton page={page} />}>
               <Pages
@@ -1505,6 +1628,9 @@ export default function App() {
                 ready={markReady}
                 coreLoading={coreLoading}
                 coreError={coreError}
+                demoMode={demoMode}
+                canUseLiveApi={CAN_USE_LIVE_API}
+                setDemoMode={(enabled) => void toggleDemoMode(enabled)}
                 overview={overview}
                 snapshotStatus={snapshotStatus}
                 facilities={facilities}
@@ -1546,9 +1672,14 @@ export default function App() {
             <i /> STOCK SENSE <b>/</b> MEDICINE SUPPLY INTELLIGENCE
           </span>
           <span>
-            Operational snapshot {snapshotStatus?.snapshot_date ?? "2026-06-26"}
-            {settingsInfo?.read_only_mode ? " · Read-only verification" : ""}
-            {" · "}© 2026 Anuj Ugale
+            {demoMode
+              ? `Demo simulation (${snapshotStatus?.snapshot_date ?? todayIsoDate()})`
+              : snapshotStatus?.snapshot_date
+                ? `Operational snapshot ${snapshotStatus.snapshot_date}${settingsInfo?.read_only_mode ? " · Read-only verification" : ""}`
+                : coreError
+                  ? "Backend snapshot unavailable"
+                  : "Loading operational snapshot..."}
+            {" · "}© {new Date().getFullYear()} Anuj Ugale
           </span>
         </footer>
       </div>
@@ -1597,6 +1728,7 @@ export default function App() {
         <Search
           key="search"
           medicines={medicines}
+          unavailable={Boolean(coreError)}
           close={close}
           go={go}
           openMedicine={openMedicine}
@@ -1617,7 +1749,7 @@ export default function App() {
           key="receive"
           facilities={facilities}
           medicines={medicines}
-          referenceDate={snapshotStatus?.snapshot_date ?? "2026-06-26"}
+          referenceDate={snapshotStatus?.snapshot_date ?? overview?.reference_date ?? todayIsoDate()}
           operatorName={operatorName}
           close={close}
           receive={receiveStock}
@@ -1694,7 +1826,11 @@ export default function App() {
                 </div>
               ))
             ) : (
-              <p className="muted">No activity entries recorded yet.</p>
+              <p className="muted" role={coreError ? "status" : undefined}>
+                {coreError
+                  ? "Activity data is unavailable until the backend reconnects."
+                  : "No activity entries recorded yet."}
+              </p>
             )}
           </div>
           <div className="modal-actions">

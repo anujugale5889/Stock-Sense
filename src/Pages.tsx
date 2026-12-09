@@ -35,6 +35,9 @@ export type PageProps = {
   ready: () => void;
   coreLoading: boolean;
   coreError: string | null;
+  demoMode: boolean;
+  canUseLiveApi: boolean;
+  setDemoMode: (enabled: boolean) => void;
   overview: DashboardOverviewResponse | null;
   snapshotStatus: SnapshotStatusResponse | null;
   facilities: FacilityStockSummary[];
@@ -132,17 +135,32 @@ function Orbit() {
   );
 }
 
-function ApiErrorPanel({ error, onRetry }: { error: string; onRetry: () => void }) {
+function ApiErrorPanel({
+  error,
+  onRetry,
+  onDemo,
+}: {
+  error: string;
+  onRetry: () => void;
+  onDemo?: () => void;
+}) {
   return (
-    <section className="panel padded section-gap">
+    <section className="panel padded section-gap api-error-panel" role="alert">
       <Empty
         icon="alert"
         title="Operational backend error"
         text={error}
         action={
-          <Action primary icon="refresh" onClick={onRetry}>
-            Retry request
-          </Action>
+          <div className="panel-actions">
+            <Action primary icon="refresh" onClick={onRetry}>
+              Retry request
+            </Action>
+            {onDemo && (
+              <Action icon="sparkles" onClick={onDemo}>
+                Switch to Demo Mode
+              </Action>
+            )}
+          </div>
         }
       />
     </section>
@@ -160,7 +178,7 @@ function Kpi({
   go,
 }: {
   title: string;
-  value: number;
+  value: number | string | null;
   detail: string;
   tag: string;
   icon: IconName;
@@ -178,7 +196,13 @@ function Kpi({
       </span>
       <span className="kpi-label">{title}</span>
       <strong>
-        <Count value={value} decimals={value % 1 ? 1 : 0} />
+        {value === null ? (
+          "—"
+        ) : typeof value === "number" ? (
+          <Count value={value} decimals={value % 1 ? 1 : 0} />
+        ) : (
+          value
+        )}
       </strong>
       <small>{detail}</small>
     </button>
@@ -191,7 +215,7 @@ function RiskRing({
   go,
 }: {
   riskCounts: Record<Risk, number>;
-  totalMonitored: number;
+  totalMonitored: number | null;
   go: PageProps["go"];
 }) {
   const [active, setActive] = useState<number | null>(null);
@@ -229,8 +253,14 @@ function RiskRing({
           )}
         </svg>
         <div className="ring-text">
-          <strong>{active === null ? totalMonitored : counts[active]}</strong>
-          <span>{active === null ? "Medicines monitored" : `${risks[active]} risk`}</span>
+          <strong>{active === null ? (totalMonitored ?? "—") : counts[active]}</strong>
+          <span>
+            {active === null
+              ? totalMonitored === null
+                ? "Risk summary unavailable"
+                : "Medicines monitored"
+              : `${risks[active]} risk`}
+          </span>
         </div>
       </div>
       <div className="risk-legend">
@@ -277,13 +307,15 @@ function HistoryControl({
   );
 }
 
-function Stats({ items }: { items: [string, string | number, string][] }) {
+function Stats({ items }: { items: [string, string | number | null, string][] }) {
   return (
     <section className="stats-grid">
       {items.map(([label, value, detail]) => (
         <div className="panel stat" key={label} data-tilt>
           <span>{label}</span>
-          <strong>{typeof value === "number" ? <Count value={value} /> : value}</strong>
+          <strong>
+            {value === null ? "—" : typeof value === "number" ? <Count value={value} /> : value}
+          </strong>
           <small>{detail}</small>
         </div>
       ))}
@@ -374,6 +406,7 @@ function Overview(p: PageProps) {
   }, [loadNetworkForecast, p.dataVersion]);
 
   const ov = p.overview;
+  const ovUnavailable = !ov && Boolean(p.coreError);
   const riskCounts: Record<Risk, number> = ov
     ? {
         Critical: ov.risk_distribution.critical,
@@ -399,7 +432,7 @@ function Overview(p: PageProps) {
         <Orbit />
         <div className="hero-copy">
           <span className="eyebrow accent">
-            <i /> SUPPLY NETWORK BRIEF
+            <i /> {p.demoMode ? "SIMULATED SUPPLY NETWORK BRIEF" : "SUPPLY NETWORK BRIEF"}
           </span>
           <h1>
             {greeting}
@@ -407,7 +440,9 @@ function Overview(p: PageProps) {
             <span>.</span>
           </h1>
           <p>
-            Your medicine supply network, live from the operational SQLite ledger.
+            {p.demoMode
+              ? "Your interactive medicine supply demo across 5 facilities and 6 essential medicines."
+              : "Your medicine supply network, live from the operational SQLite ledger."}
             <br className="hero-break" /> Review shortages, expiring batches, and replenishment queues.
           </p>
           <Action primary icon="arrow" onClick={() => p.go("procurement")}>
@@ -415,12 +450,24 @@ function Overview(p: PageProps) {
           </Action>
         </div>
         <div className="hero-stamp">
-          <span>01 / NETWORK SNAPSHOT</span>
-          <b>{ov ? formatDate(ov.reference_date).toUpperCase() + " 2026" : "LOADING..."}</b>
+          <span>{p.demoMode ? "01 / DEMO SNAPSHOT" : "01 / NETWORK SNAPSHOT"}</span>
+          <b>
+            {ov
+              ? `${formatDate(ov.reference_date).toUpperCase()} ${new Date(`${ov.reference_date}T00:00:00Z`).getUTCFullYear()}`
+              : p.coreLoading && !p.coreError
+                ? "LOADING..."
+                : "UNAVAILABLE"}
+          </b>
         </div>
       </section>
 
-      {p.coreError && <ApiErrorPanel error={p.coreError} onRetry={p.refresh} />}
+      {p.coreError && (
+        <ApiErrorPanel
+          error={p.coreError}
+          onRetry={p.refresh}
+          onDemo={!p.demoMode ? () => p.setDemoMode(true) : undefined}
+        />
+      )}
 
       <div className="section-heading">
         <div>
@@ -428,18 +475,25 @@ function Overview(p: PageProps) {
           <h2>Network overview</h2>
         </div>
         <span className="context-label">
-          <Icon name="clock" size={14} /> Snapshot {ov?.reference_date ?? "2026-06-26"}
+          <Icon name="clock" size={14} />{" "}
+          {ov
+            ? `Snapshot ${ov.reference_date}`
+            : p.coreLoading && !p.coreError
+              ? "Loading snapshot..."
+              : "Snapshot unavailable"}
         </span>
       </div>
 
       <section className="kpi-grid" aria-label="Network overview">
         <Kpi
           title="Catalog medicines"
-          value={ov?.kpis.total_medicines ?? p.medicines.length}
+          value={ov ? ov.kpis.total_medicines : ovUnavailable ? "Unavailable" : "..."}
           detail={
             ov
               ? `${ov.kpis.total_categories} categories across ${ov.kpis.total_facilities} facilities`
-              : "Loading operational catalog..."
+              : ovUnavailable
+                ? "Data unavailable while backend offline"
+                : "Loading operational catalog..."
           }
           tag="Catalog"
           icon="box"
@@ -449,11 +503,13 @@ function Overview(p: PageProps) {
         />
         <Kpi
           title="Usable stock units"
-          value={ov?.kpis.total_usable_units ?? 0}
+          value={ov ? ov.kpis.total_usable_units : ovUnavailable ? "Unavailable" : "..."}
           detail={
             ov
-              ? `${ov.kpis.usable_stock_pct ?? 0}% of ${formatNumber(ov.kpis.total_physical_units)} physical · ${formatNumber(ov.kpis.total_reserved_units)} reserved`
-              : "Loading physical & usable totals..."
+              ? `${ov.kpis.usable_stock_pct ?? "—"}% of ${formatNumber(ov.kpis.total_physical_units)} physical · ${formatNumber(ov.kpis.total_reserved_units)} reserved`
+              : ovUnavailable
+                ? "Cannot verify stock levels offline"
+                : "Loading physical & usable totals..."
           }
           tag="Stock"
           icon="grid"
@@ -463,25 +519,35 @@ function Overview(p: PageProps) {
         />
         <Kpi
           title="At-risk medicines"
-          value={ov?.kpis.at_risk_medicines ?? 0}
+          value={
+            ov
+              ? (ov.kpis.at_risk_medicines ?? "Unavailable")
+              : ovUnavailable
+                ? "Unavailable"
+                : "..."
+          }
           detail={
             ov
               ? `${ov.kpis.critical_medicines ?? 0} critical · ${ov.kpis.open_stockout_events} open stockouts`
-              : "Loading risk assessment..."
+              : ovUnavailable
+                ? "Risk assessment unavailable offline"
+                : "Loading risk assessment..."
           }
           tag="Attention"
           icon="alert"
-          tone="critical"
+          tone={ovUnavailable ? "medium" : "critical"}
           page="stockout"
           go={p.go}
         />
         <Kpi
           title="Near-expiry batches"
-          value={ov?.kpis.near_expiry_batches ?? 0}
+          value={ov ? ov.kpis.near_expiry_batches : ovUnavailable ? "Unavailable" : "..."}
           detail={
             ov
               ? `${ov.kpis.quarantined_batches} quarantined · ${ov.kpis.open_purchase_orders} open POs`
-              : "Loading batch expiry watch..."
+              : ovUnavailable
+                ? "Batch expiry watch unavailable offline"
+                : "Loading batch expiry watch..."
           }
           tag="Monitoring"
           icon="clock"
@@ -528,16 +594,20 @@ function Overview(p: PageProps) {
             status={fcData?.status}
             loading={fcLoading}
             error={fcError}
-            onRetry={() => void loadNetworkForecast()}
+            onRetry={p.coreError ? undefined : () => void loadNetworkForecast()}
           />
         </article>
         <article className="panel risk-panel">
           <PanelTitle eyebrow="03 / NETWORK HEALTH" title="Stockout risk" />
-          <RiskRing
-            riskCounts={riskCounts}
-            totalMonitored={ov?.kpis.total_medicines ?? p.medicines.length}
-            go={p.go}
-          />
+          {ovUnavailable ? (
+            <p className="muted" role="status">Risk distribution unavailable while the backend is offline.</p>
+          ) : (
+            <RiskRing
+              riskCounts={riskCounts}
+              totalMonitored={ov?.kpis.total_medicines ?? p.medicines.length}
+              go={p.go}
+            />
+          )}
           <button className="text-button panel-link" onClick={() => p.go("stockout")}>
             Explore stockout risks <Icon name="arrow" size={16} />
           </button>
@@ -560,7 +630,11 @@ function Overview(p: PageProps) {
               </div>
             ))
           ) : (
-            <p className="muted">No category coverage metrics available yet.</p>
+            <p className="muted" role={p.coreError ? "status" : undefined}>
+              {p.coreError
+                ? "Category coverage unavailable while the backend is offline."
+                : "No category coverage metrics available yet."}
+            </p>
           )}
         </article>
 
@@ -574,7 +648,9 @@ function Overview(p: PageProps) {
               </span>
             }
           />
-          {p.liveUpdates.length ? (
+          {p.coreError ? (
+            <p className="muted" role="status">Supply alerts unavailable until the operational snapshot loads.</p>
+          ) : p.liveUpdates.length ? (
             p.liveUpdates.map((x) => (
               <button
                 className="list-row"
@@ -606,7 +682,11 @@ function Overview(p: PageProps) {
               </button>
             }
           />
-          <ActivityList items={p.activityLogs.slice(0, 4)} />
+          {p.coreError ? (
+            <p className="muted" role="status">Activity data unavailable until the operational snapshot loads.</p>
+          ) : (
+            <ActivityList items={p.activityLogs.slice(0, 4)} />
+          )}
         </article>
       </section>
     </>
@@ -696,27 +776,42 @@ function Inventory(p: PageProps) {
         }
       />
 
-      {p.coreError && <ApiErrorPanel error={p.coreError} onRetry={p.refresh} />}
+      {p.coreError && (
+        <ApiErrorPanel
+          error={p.coreError}
+          onRetry={p.refresh}
+          onDemo={!p.demoMode ? () => p.setDemoMode(true) : undefined}
+        />
+      )}
 
       <Stats
-        items={[
-          ["Medicines", p.medicines.length, "Across live SQLite catalog"],
-          [
-            "Usable units",
-            p.medicines.reduce((n, m) => n + m.usable_stock, 0),
-            "Excludes expired & quarantined",
-          ],
-          [
-            "Reserved units",
-            p.medicines.reduce((n, m) => n + m.reserved_stock, 0),
-            "Allocated to open transfers",
-          ],
-          [
-            "Active batches",
-            p.medicines.reduce((n, m) => n + m.active_batch_count, 0),
-            `${p.overview?.kpis.total_quarantined_units ?? 0} quarantined units`,
-          ],
-        ]}
+        items={
+          p.overview
+            ? [
+                ["Medicines", p.medicines.length, p.demoMode ? "Simulated network catalog" : "Across live SQLite catalog"],
+                [
+                  "Usable units",
+                  p.medicines.reduce((n, m) => n + m.usable_stock, 0),
+                  "Excludes expired & quarantined",
+                ],
+                [
+                  "Reserved units",
+                  p.medicines.reduce((n, m) => n + m.reserved_stock, 0),
+                  "Allocated to open transfers",
+                ],
+                [
+                  "Active batches",
+                  p.medicines.reduce((n, m) => n + m.active_batch_count, 0),
+                  `${p.overview.kpis.total_quarantined_units} quarantined units`,
+                ],
+              ]
+            : [
+                ["Medicines", p.coreError ? "Unavailable" : "...", "Catalog status"],
+                ["Usable units", p.coreError ? "Unavailable" : "...", "Awaiting stock verification"],
+                ["Reserved units", p.coreError ? "Unavailable" : "...", "Awaiting transfer ledger"],
+                ["Active batches", p.coreError ? "Unavailable" : "...", "Awaiting batch register"],
+              ]
+        }
       />
 
       <section className="panel padded">
@@ -730,14 +825,16 @@ function Inventory(p: PageProps) {
               >
                 {tab === "catalog" ? "View batches & ledger" : "View catalog summary"}
               </Action>
-              <a
+              <button
+                type="button"
                 className="button secondary"
-                href={api.exportReportCsvUrl("inventory_snapshot")}
-                download="stock-sense-inventory-snapshot.csv"
-                onClick={() => p.toast("Downloading inventory snapshot CSV")}
+                onClick={() => {
+                  api.downloadReportCsv("inventory_snapshot", "stock-sense-inventory-snapshot.csv");
+                  p.toast("Downloading inventory snapshot CSV");
+                }}
               >
                 Export CSV <Icon name="download" size={16} />
-              </a>
+              </button>
             </div>
           }
         />
@@ -793,7 +890,11 @@ function Inventory(p: PageProps) {
         </div>
 
         {tab === "catalog" ? (
-          items.length ? (
+          p.coreError ? (
+            <p className="muted" role="status">Medicine catalog unavailable. Retry the request to load verified inventory.</p>
+          ) : p.coreLoading ? (
+            <p className="muted" role="status">Loading verified medicine catalog...</p>
+          ) : items.length ? (
             <div className="table-scroll" tabIndex={0} role="region" aria-label="Medicine catalog table">
               <table>
                 <thead>
@@ -967,6 +1068,7 @@ function Forecast(p: PageProps) {
         setFcData(res);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        setFcData(null);
         setError(err instanceof Error ? err.message : "Failed to load operational forecast.");
       } finally {
         setLoading(false);
@@ -996,7 +1098,13 @@ function Forecast(p: PageProps) {
         }
       />
 
-      {error && <ApiErrorPanel error={error} onRetry={() => void loadForecast()} />}
+      {(p.coreError || error) && (
+        <ApiErrorPanel
+          error={p.coreError ?? error!}
+          onRetry={() => (p.coreError ? p.refresh() : void loadForecast())}
+          onDemo={!p.demoMode ? () => p.setDemoMode(true) : undefined}
+        />
+      )}
 
       <div className="analytics-grid forecast-layout">
         <article className="panel chart-panel">
@@ -1041,6 +1149,7 @@ function Forecast(p: PageProps) {
               <option value={7}>7-day horizon</option>
               <option value={14}>14-day horizon</option>
               <option value={30}>30-day horizon</option>
+              <option value={90}>90-day horizon</option>
             </select>
           </div>
 
@@ -1048,8 +1157,10 @@ function Forecast(p: PageProps) {
             <strong>
               {fcData?.projected_total !== null && fcData?.projected_total !== undefined ? (
                 <Count value={Math.round(fcData.projected_total)} />
-              ) : loading ? (
+              ) : loading && !error && !p.coreError ? (
                 "..."
+              ) : error || p.coreError ? (
+                "Unavailable"
               ) : (
                 "Insufficient evidence"
               )}
@@ -1078,7 +1189,6 @@ function Forecast(p: PageProps) {
             status={fcData?.status}
             loading={loading}
             error={error}
-            onRetry={() => void loadForecast()}
           />
         </article>
 
@@ -1087,7 +1197,14 @@ function Forecast(p: PageProps) {
             <Icon name="sparkles" size={20} />
           </span>
           <PanelTitle eyebrow="METHODOLOGY & CAVEATS" title="Operational caveats" />
-          <p>{fcData?.residual_censoring_note ?? "Loading operational baseline caveats..."}</p>
+          <p>
+            {fcData?.residual_censoring_note ??
+              (error || p.coreError
+                ? "Operational caveats unavailable until the forecast request succeeds."
+                : loading
+                  ? "Loading operational baseline caveats..."
+                  : "No operational caveat metadata was returned.")}
+          </p>
           <div className="info-list">
             <div>
               <span>Daily baseline rate</span>
@@ -1129,17 +1246,23 @@ function Forecast(p: PageProps) {
           [
             "Forecast window",
             `${horizonDays} days`,
-            fcData ? `${fcData.forecast_window_start} to ${fcData.forecast_window_end}` : "Loading...",
+            fcData
+              ? `${fcData.forecast_window_start} to ${fcData.forecast_window_end}`
+              : loading && !error && !p.coreError
+                ? "Loading..."
+                : "Unavailable",
           ],
           [
             "Methodology status",
-            fcData?.status ?? "loading",
+            fcData?.status ?? (loading && !error && !p.coreError ? "loading" : "unavailable"),
             fcData?.methodology ?? "operational_baseline_estimate",
           ],
           [
             "Excluded days",
-            fcData?.excluded_observation_days ?? 0,
-            `${fcData?.excluded_stockout_days ?? 0} stockout · ${fcData?.excluded_recovery_days ?? 0} recovery`,
+            fcData ? fcData.excluded_observation_days : error || p.coreError ? "Unavailable" : "...",
+            fcData
+              ? `${fcData.excluded_stockout_days} stockout · ${fcData.excluded_recovery_days} recovery`
+              : "Awaiting observation summary",
           ],
         ]}
       />
@@ -1176,6 +1299,7 @@ function Stockout(p: PageProps) {
         setData(res);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        setData(null);
         setError(err instanceof Error ? err.message : "Failed to load stockout intelligence.");
       } finally {
         setLoading(false);
@@ -1214,7 +1338,13 @@ function Stockout(p: PageProps) {
         }
       />
 
-      {error && <ApiErrorPanel error={error} onRetry={() => void loadStockouts()} />}
+      {(p.coreError || error) && (
+        <ApiErrorPanel
+          error={p.coreError ?? error!}
+          onRetry={() => (p.coreError ? p.refresh() : void loadStockouts())}
+          onDemo={!p.demoMode ? () => p.setDemoMode(true) : undefined}
+        />
+      )}
 
       <section className="stats-grid four" aria-label="Filter by risk tier">
         {risks.map((r) => (
@@ -1226,9 +1356,9 @@ function Stockout(p: PageProps) {
           >
             <Badge tone={r} />
             <strong>
-              <Count value={counts[r] ?? 0} />
+              {p.overview ? <Count value={counts[r] ?? 0} /> : p.coreError ? "—" : "..."}
             </strong>
-            <small>Medicines in tier</small>
+            <small>{p.overview ? "Medicines in tier" : "Awaiting risk summary"}</small>
           </button>
         ))}
       </section>
@@ -1236,7 +1366,7 @@ function Stockout(p: PageProps) {
       <section className="panel padded section-gap">
         <PanelTitle
           eyebrow="FACILITY X MEDICINE WATCHLIST"
-          title={`Operational coverage watchlist (${watchlist.length})`}
+          title={`Operational coverage watchlist (${!data && (error || p.coreError) ? "unavailable" : data ? watchlist.length : "..."})`}
           action={
             <div className="panel-actions">
               <select
@@ -1271,6 +1401,8 @@ function Stockout(p: PageProps) {
 
         {loading && !data ? (
           <p className="muted">Loading facility stockout watchlist...</p>
+        ) : !data && (error || p.coreError) ? (
+          <p className="muted" role="status">Stockout watchlist unavailable. Retry the request to load verified data.</p>
         ) : watchlist.length ? (
           <div className="table-scroll" tabIndex={0} role="region" aria-label="Stockout watchlist">
             <table>
@@ -1350,7 +1482,7 @@ function Stockout(p: PageProps) {
       <section className="panel padded">
         <PanelTitle
           eyebrow="EPISODE REGISTER"
-          title={`Historical & open stockout events (${data?.events_total ?? 0})`}
+          title={`Historical & open stockout events (${data ? data.events_total : error || p.coreError ? "unavailable" : "..."})`}
         />
         {events.length ? (
           <div className="table-scroll" tabIndex={0} role="region" aria-label="Stockout episodes">
@@ -1391,6 +1523,8 @@ function Stockout(p: PageProps) {
               </tbody>
             </table>
           </div>
+        ) : error || p.coreError ? (
+          <p className="muted" role="status">Stockout events unavailable until the request succeeds.</p>
         ) : (
           <Empty title="No stockout events in filter" text="No stockout episodes matched the current filters." />
         )}
@@ -1424,6 +1558,7 @@ function Expiry(p: PageProps) {
         setData(res);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        setData(null);
         setError(err instanceof Error ? err.message : "Failed to load expiry intelligence.");
       } finally {
         setLoading(false);
@@ -1448,28 +1583,42 @@ function Expiry(p: PageProps) {
         subtitle="FEFO-prioritized expiring, expired, and quarantined batches with explicit human review audit logging."
       />
 
-      {error && <ApiErrorPanel error={error} onRetry={() => void loadExpiry()} />}
+      {(p.coreError || error) && (
+        <ApiErrorPanel
+          error={p.coreError ?? error!}
+          onRetry={() => (p.coreError ? p.refresh() : void loadExpiry())}
+          onDemo={!p.demoMode ? () => p.setDemoMode(true) : undefined}
+        />
+      )}
 
       <Stats
-        items={[
-          [
-            "Expired / Quarantined",
-            (data?.expired_batches_count ?? 0) + (data?.quarantined_count ?? 0),
-            `${data?.expired_batches_count ?? 0} expired · ${data?.quarantined_count ?? 0} quarantined`,
-          ],
-          [
-            "Expiring <= 60 days",
-            (data?.expiring_30d_count ?? 0) + (data?.expiring_60d_count ?? 0),
-            `${data?.expiring_30d_count ?? 0} <=30d · ${data?.expiring_60d_count ?? 0} 31–60d`,
-          ],
-          ["Reviewed batches", data?.reviewed_count ?? 0, "Persisted audit timestamps"],
-        ]}
+        items={
+          data
+            ? [
+                [
+                  "Expired / Quarantined",
+                  data.expired_batches_count + data.quarantined_count,
+                  `${data.expired_batches_count} expired · ${data.quarantined_count} quarantined`,
+                ],
+                [
+                  "Expiring <= 60 days",
+                  data.expiring_30d_count + data.expiring_60d_count,
+                  `${data.expiring_30d_count} <=30d · ${data.expiring_60d_count} 31–60d`,
+                ],
+                ["Reviewed batches", data.reviewed_count, "Persisted audit timestamps"],
+              ]
+            : [
+                ["Expired / Quarantined", error || p.coreError ? "Unavailable" : "...", "Containment summary"],
+                ["Expiring <= 60 days", error || p.coreError ? "Unavailable" : "...", "FEFO cohort watch"],
+                ["Reviewed batches", error || p.coreError ? "Unavailable" : "...", "Inspection log"],
+              ]
+        }
       />
 
       <section className="panel padded">
         <PanelTitle
           eyebrow="FEFO BATCH REGISTER"
-          title={`Expiry watchlist (${data?.total ?? 0})`}
+          title={`Expiry watchlist (${data ? data.total : error || p.coreError ? "unavailable" : "..."})`}
           action={
             <div className="panel-actions">
               <select
@@ -1502,6 +1651,8 @@ function Expiry(p: PageProps) {
 
         {loading && !data ? (
           <p className="muted">Loading expiry cohorts...</p>
+        ) : !data && (error || p.coreError) ? (
+          <p className="muted" role="status">Expiry data unavailable. Retry the request to load verified batches.</p>
         ) : batches.length ? (
           <div className="table-scroll" tabIndex={0} role="region" aria-label="Expiry watchlist">
             <table>
@@ -1605,6 +1756,10 @@ function Procurement(p: PageProps) {
       setTransfers(trList.items);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
+      setRecs([]);
+      setPos([]);
+      setRedistRecs([]);
+      setTransfers([]);
       setError(err instanceof Error ? err.message : "Failed to load procurement & redistribution queues.");
     } finally {
       setLoading(false);
@@ -1686,14 +1841,16 @@ function Procurement(p: PageProps) {
         subtitle="Operationally derived replenishment drafts and safety-checked surplus transfers. Every order and stock reservation requires explicit human confirmation."
         action={
           <div className="panel-actions">
-            <a
+            <button
+              type="button"
               className="button secondary"
-              href={api.exportReportCsvUrl("procurement_draft")}
-              download="stock-sense-procurement-draft.csv"
-              onClick={() => p.toast("Exporting procurement drafts CSV")}
+              onClick={() => {
+                api.downloadReportCsv("procurement_draft", "stock-sense-procurement-draft.csv");
+                p.toast("Exporting procurement drafts CSV");
+              }}
             >
               Export CSV <Icon name="download" size={16} />
-            </a>
+            </button>
             <Action
               primary
               icon="check"
@@ -1712,11 +1869,17 @@ function Procurement(p: PageProps) {
         }
       />
 
-      {error && <ApiErrorPanel error={error} onRetry={() => void loadPlanner()} />}
+      {(p.coreError || error) && (
+        <ApiErrorPanel
+          error={p.coreError ?? error!}
+          onRetry={() => (p.coreError ? p.refresh() : void loadPlanner())}
+          onDemo={!p.demoMode ? () => p.setDemoMode(true) : undefined}
+        />
+      )}
 
       <div className="work-grid section-gap">
         <section className="panel padded">
-          <PanelTitle eyebrow="OPERATIONAL REPLENISHMENT" title={`Procurement queue (${recs.length})`} />
+          <PanelTitle eyebrow="OPERATIONAL REPLENISHMENT" title={`Procurement queue (${error ? "unavailable" : recs.length})`} />
           {loading && !recs.length ? (
             <p className="muted">Calculating net positions and depot headroom...</p>
           ) : recs.length ? (
@@ -1745,6 +1908,8 @@ function Procurement(p: PageProps) {
                 </div>
               );
             })
+          ) : error ? (
+            <p className="muted" role="status">Recommendations unavailable until the request succeeds.</p>
           ) : (
             <Empty
               title="No replenishment deficits"
@@ -1760,7 +1925,9 @@ function Procurement(p: PageProps) {
             title={`Active purchase drafts (${openDrafts.length})`}
             action={<span className="status-pill">{formatNumber(totalDraftUnits)} units</span>}
           />
-          {openDrafts.length ? (
+          {p.coreError ? (
+            <p className="muted" role="status">Drafts unavailable until the operational snapshot loads.</p>
+          ) : openDrafts.length ? (
             openDrafts.map((d) => (
               <div className="draft-row" key={d.id}>
                 <div>
@@ -1823,9 +1990,11 @@ function Procurement(p: PageProps) {
         <section className="panel padded">
           <PanelTitle
             eyebrow="SAFETY-BOUNDED SURPLUS MATCHING"
-            title={`Redistribution suggestions (${redistRecs.length})`}
+            title={`Redistribution suggestions (${error ? "unavailable" : redistRecs.length})`}
           />
-          {redistRecs.length ? (
+          {error ? (
+            <p className="muted" role="status">Redistribution suggestions unavailable until the request succeeds.</p>
+          ) : redistRecs.length ? (
             redistRecs.map((item) => (
               <div
                 className="compact-row"
@@ -1852,8 +2021,10 @@ function Procurement(p: PageProps) {
         </section>
 
         <section className="panel padded">
-          <PanelTitle eyebrow="TRANSFER AUTHORIZATION" title={`Inter-facility transfers (${transfers.length})`} />
-          {transfers.length ? (
+          <PanelTitle eyebrow="TRANSFER AUTHORIZATION" title={`Inter-facility transfers (${error ? "unavailable" : transfers.length})`} />
+          {error ? (
+            <p className="muted" role="status">Transfer data unavailable until the request succeeds.</p>
+          ) : transfers.length ? (
             transfers.slice(0, 8).map((tr) => (
               <div className="compact-row" key={tr.id}>
                 <span>
@@ -1894,8 +2065,10 @@ function Procurement(p: PageProps) {
       </div>
 
       <section className="panel padded">
-        <PanelTitle eyebrow="UPSTREAM PIPELINE" title={`Recent purchase orders (${pos.length})`} />
-        {pos.length ? (
+        <PanelTitle eyebrow="UPSTREAM PIPELINE" title={`Recent purchase orders (${error ? "unavailable" : pos.length})`} />
+        {error ? (
+          <p className="muted" role="status">Purchase orders unavailable until the request succeeds.</p>
+        ) : pos.length ? (
           <div className="table-scroll" tabIndex={0} role="region" aria-label="Purchase orders">
             <table>
               <thead>
@@ -1967,6 +2140,7 @@ function Reports(p: PageProps) {
         setSummary(res);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        setSummary(null);
         setError(err instanceof Error ? err.message : "Failed to load operational report.");
       } finally {
         setLoading(false);
@@ -1989,7 +2163,13 @@ function Reports(p: PageProps) {
         subtitle="Preview live SQLite operational reports and download CSV exports with formula-injection neutralization."
       />
 
-      {error && <ApiErrorPanel error={error} onRetry={() => void loadSummary()} />}
+      {(p.coreError || error) && (
+        <ApiErrorPanel
+          error={p.coreError ?? error!}
+          onRetry={() => (p.coreError ? p.refresh() : void loadSummary())}
+          onDemo={!p.demoMode ? () => p.setDemoMode(true) : undefined}
+        />
+      )}
 
       <div className="work-grid">
         <section className="panel padded">
@@ -1997,14 +2177,16 @@ function Reports(p: PageProps) {
             eyebrow="EXPORT WORKBENCH"
             title="Operational reports"
             action={
-              <a
+              <button
+                type="button"
                 className="button primary"
-                href={api.exportReportCsvUrl(kind)}
-                download={`stock-sense-${kind}.csv`}
-                onClick={() => p.toast(`Downloading ${kind} CSV`)}
+                onClick={() => {
+                  api.downloadReportCsv(kind, `stock-sense-${kind}.csv`);
+                  p.toast(`Downloading ${kind} CSV`);
+                }}
               >
                 Download CSV <Icon name="download" size={16} />
-              </a>
+              </button>
             }
           />
           <div className="report-form section-gap">
@@ -2029,6 +2211,8 @@ function Reports(p: PageProps) {
 
           {loading && !summary ? (
             <p className="muted">Generating report summary...</p>
+          ) : error ? (
+            <p className="muted" role="status">Report preview unavailable until the request succeeds.</p>
           ) : summary && summary.rows.length > 0 ? (
             <>
               <p className="muted forecast-warning">
@@ -2061,8 +2245,12 @@ function Reports(p: PageProps) {
         </section>
 
         <section className="panel padded">
-          <PanelTitle eyebrow="OPERATIONAL AUDIT LOG" title={`Recent activity (${p.activityLogs.length})`} />
-          <ActivityList items={p.activityLogs} />
+          <PanelTitle eyebrow="OPERATIONAL AUDIT LOG" title={`Recent activity (${p.coreError ? "unavailable" : p.activityLogs.length})`} />
+          {p.coreError ? (
+            <p className="muted" role="status">Activity data unavailable until the operational snapshot loads.</p>
+          ) : (
+            <ActivityList items={p.activityLogs} />
+          )}
         </section>
       </div>
     </>
@@ -2197,17 +2385,24 @@ function Settings(p: PageProps) {
               <i />
             </label>
           ))}
-          <p className="muted">Applies to the notification centre for this session.</p>
+          <p className="muted">Applies to the notification center for this session.</p>
         </section>
 
         <section className="panel padded settings-data">
           <PanelTitle
             eyebrow="OPERATIONAL BACKEND"
-            title="Database & policy metadata"
+            title="Database, mode & policy metadata"
             action={
-              <Action icon="refresh" onClick={p.refresh}>
-                Recheck snapshot
-              </Action>
+              <div className="panel-actions">
+                {p.canUseLiveApi && (
+                  <Action onClick={() => p.setDemoMode(!p.demoMode)}>
+                    {p.demoMode ? "Switch to Live API" : "Switch to Demo Mode"}
+                  </Action>
+                )}
+                <Action icon="refresh" onClick={p.refresh}>
+                  Recheck snapshot
+                </Action>
+              </div>
             }
           />
           {cfg ? (

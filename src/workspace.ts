@@ -24,7 +24,19 @@ export type Theme = (typeof themes)[number]["id"];
 export const risks = ["Critical", "High", "Medium", "Low"] as const;
 export type Risk = (typeof risks)[number];
 
-export const snapshot = new Date("2026-06-26T12:00:00Z");
+export function todayIsoDate(now: Date = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function addDaysIso(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
 
 export const DISPLAY_NAME_STORAGE_KEY = "stock-sense-display-name";
 export const MAX_DISPLAY_NAME_LENGTH = 50;
@@ -88,6 +100,6 @@ export const formatDateTime = (iso: string) =>
   }).format(new Date(iso));
 
 export const daysFromSnapshot = (date: string, refDate?: string) => {
-  const base = refDate ? new Date(`${refDate}T12:00:00Z`).getTime() : snapshot.getTime();
+  const base = new Date(`${refDate ?? todayIsoDate()}T12:00:00Z`).getTime();
   return Math.ceil((new Date(`${date.slice(0, 10)}T12:00:00Z`).getTime() - base) / 86_400_000);
 };
